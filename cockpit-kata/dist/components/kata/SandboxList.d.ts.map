@@ -1,0 +1,1 @@
+{"version":3,"file":"SandboxList.d.ts","sourceRoot":"","sources":["../../../src/components/kata/SandboxList.tsx"],"names":[],"mappings":"AAEA,OAAO,KAA8B,MAAM,OAAO,CAAC;AAkCnD,OAAO,EAAkB,KAAK,OAAO,EAAE,MAAM,iBAAiB,CAAC;AAgB/D,UAAU,gBAAgB;IACxB,eAAe,EAAE,CAAC,OAAO,EAAE,OAAO,KAAK,IAAI,CAAC;CAC7C;AAED,wBAAgB,WAAW,CAAC,EAAE,eAAe,EAAE,EAAE,gBAAgB,qBAiQhE"}

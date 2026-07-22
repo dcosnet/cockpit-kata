@@ -1,0 +1,16 @@
+{
+  "name": "kata",
+  "requires": {
+    "cockpit": "286"
+  },
+  "tools": {
+    "index": {
+      "label": "Kata Containers",
+      "priority": 1
+    }
+  },
+  "preload": [
+    "index"
+  ],
+  "content-security-policy": "default-src 'self'; connect-src 'self' http://127.0.0.1:8090 ws:; style-src 'self' 'unsafe-inline'; img-src 'self' data:;"
+}
