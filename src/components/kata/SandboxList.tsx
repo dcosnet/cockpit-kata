@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import { useState, useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -22,19 +22,31 @@ import {
 } from "@/components/ui/dropdown-menu";
 import {
   Search,
-  Plus,
+  RefreshCw,
   MoreVertical,
   Play,
   Square,
-  RotateCcw,
-  Terminal,
+  Trash2,
+  Info,
+  Activity,
   Boxes,
-  Cpu,
   HardDrive,
   Zap,
   AlertTriangle,
 } from "lucide-react";
-import { fetchSandboxes, type Sandbox } from "@/lib/kata-mock";
+import { type Sandbox } from "@/lib/kata-types";
+import { errorText, fetchSandboxes, removeSandbox, stopSandbox } from "@/lib/backend/adapter";
+
+const formatMemory = (mb: number | null) =>
+  mb === null ? "—" : mb >= 1024 ? `${(mb / 1024).toFixed(1)}G` : `${mb}M`;
+
+const formatAge = (iso: string | null) => {
+  if (!iso) return "—";
+  const minutes = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 60000));
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60 * 48) return `${Math.round(minutes / 60)}h`;
+  return `${Math.round(minutes / 1440)}d`;
+};
 
 const VMM_ICONS: Record<string, string> = {
   qemu: "Q",
@@ -57,14 +69,36 @@ interface SandboxListProps {
 export function SandboxList({ onSelectSandbox }: SandboxListProps) {
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const reload = () =>
+    fetchSandboxes()
+      .then((data) => {
+        setSandboxes(data);
+        setLoadError(null);
+      })
+      .catch((e: unknown) => setLoadError(errorText(e)))
+      .finally(() => setLoading(false));
 
   useEffect(() => {
-    fetchSandboxes().then((data) => {
-      setSandboxes(data);
-      setLoading(false);
-    });
+    reload();
   }, []);
+
+  /** Runs a crictl pod action, then re-reads the list. */
+  const podAction = (sandbox: Sandbox, verb: string, action: (id: string) => Promise<void>) => {
+    if (!window.confirm(`${verb} pod ${sandbox.namespace}/${sandbox.name}?`)) return;
+    setBusyId(sandbox.id);
+    setActionError(null);
+    action(sandbox.id)
+      .catch((e: unknown) => setActionError(`${verb} ${sandbox.name}: ${errorText(e)}`))
+      .finally(() => {
+        setBusyId(null);
+        reload();
+      });
+  };
 
   const filtered = sandboxes.filter(
     (s) =>
@@ -75,6 +109,17 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
 
   const runningCount = sandboxes.filter((s) => s.status === "running").length;
   const totalCount = sandboxes.length;
+
+  if (loadError) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <div className="flex flex-col items-center gap-2 max-w-lg text-center">
+          <span className="text-sm text-red-400">Could not list Kata sandboxes</span>
+          <span className="text-xs text-slate-400 font-mono break-all">{loadError}</span>
+        </div>
+      </div>
+    );
+  }
 
   if (loading) {
     return (
@@ -105,19 +150,17 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
             color: "text-emerald-400",
           },
           {
-            label: "Total vCPU",
-            value: sandboxes
-              .filter((s) => s.status === "running")
-              .reduce((sum, s) => sum + s.cpuCores, 0),
-            icon: Cpu,
+            label: "Seen by kata-monitor",
+            value: sandboxes.filter((s) => s.agentConnected).length,
+            icon: Activity,
             color: "text-cyan-400",
           },
           {
-            label: "Total Memory",
+            label: "Guest Memory",
             value: `${(
               sandboxes
                 .filter((s) => s.status === "running")
-                .reduce((sum, s) => sum + s.memoryMB, 0) / 1024
+                .reduce((sum, s) => sum + (s.memoryMB ?? 0), 0) / 1024
             ).toFixed(1)} GiB`,
             icon: HardDrive,
             color: "text-violet-400",
@@ -160,12 +203,18 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
         </div>
         <Button
           size="sm"
-          className="bg-emerald-600 hover:bg-emerald-700 text-white h-9"
+          variant="outline"
+          className="border-slate-700 text-slate-300 h-9"
+          onClick={() => reload()}
         >
-          <Plus className="h-3.5 w-3.5 mr-1.5" />
-          Create Sandbox
+          <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+          Refresh
         </Button>
       </div>
+
+      {actionError && (
+        <div className="text-xs text-red-300 bg-red-900/10 border border-red-700/30 rounded px-3 py-2">{actionError}</div>
+      )}
 
       {/* Table */}
       {filtered.length === 0 ? (
@@ -175,7 +224,7 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
           <p className="text-xs mt-1">
             {search
               ? "Try adjusting your search filter"
-              : "Create a sandbox or check that kata-runtime is configured"}
+              : "Pods appear here once they run with a kata-* RuntimeClass"}
           </p>
         </div>
       ) : (
@@ -199,10 +248,10 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
                   Status
                 </TableHead>
                 <TableHead className="text-slate-400 text-xs font-medium">
-                  vCPU / Memory
+                  Guest Memory
                 </TableHead>
                 <TableHead className="text-slate-400 text-xs font-medium">
-                  Boot
+                  Age
                 </TableHead>
                 <TableHead className="text-slate-400 text-xs font-medium w-10" />
               </TableRow>
@@ -251,19 +300,10 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
                     </Badge>
                   </TableCell>
                   <TableCell className="text-slate-300 text-sm">
-                    {sandbox.cpuCores} / {sandbox.memoryMB >= 1024 ? `${(sandbox.memoryMB / 1024).toFixed(1)}G` : `${sandbox.memoryMB}M`}
+                    {formatMemory(sandbox.memoryMB)}
                   </TableCell>
                   <TableCell className="text-slate-400 text-sm">
-                    {sandbox.bootTimeMs > 0 ? (
-                      <span className="flex items-center gap-1">
-                        {sandbox.bootTimeMs}ms
-                        {sandbox.bootTimeMs < 150 && (
-                          <span className="text-emerald-400 text-[10px]">fast</span>
-                        )}
-                      </span>
-                    ) : (
-                      <span className="text-slate-600">--</span>
-                    )}
+                    {formatAge(sandbox.createdAt)}
                   </TableCell>
                   <TableCell>
                     <DropdownMenu>
@@ -282,23 +322,39 @@ export function SandboxList({ onSelectSandbox }: SandboxListProps) {
                         className="bg-[#131c31] border-slate-700"
                       >
                         {sandbox.status === "running" ? (
-                          <DropdownMenuItem className="text-slate-300 focus:bg-slate-800">
+                          <DropdownMenuItem
+                            className="text-slate-300 focus:bg-slate-800"
+                            disabled={busyId === sandbox.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              podAction(sandbox, "Stop", stopSandbox);
+                            }}
+                          >
                             <Square className="h-3.5 w-3.5 mr-2" />
-                            Stop
+                            Stop (crictl stopp)
                           </DropdownMenuItem>
                         ) : (
-                          <DropdownMenuItem className="text-slate-300 focus:bg-slate-800">
-                            <Play className="h-3.5 w-3.5 mr-2" />
-                            Start
+                          <DropdownMenuItem
+                            className="text-red-300 focus:bg-slate-800"
+                            disabled={busyId === sandbox.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              podAction(sandbox, "Remove", removeSandbox);
+                            }}
+                          >
+                            <Trash2 className="h-3.5 w-3.5 mr-2" />
+                            Remove (crictl rmp)
                           </DropdownMenuItem>
                         )}
-                        <DropdownMenuItem className="text-slate-300 focus:bg-slate-800">
-                          <RotateCcw className="h-3.5 w-3.5 mr-2" />
-                          Restart
-                        </DropdownMenuItem>
-                        <DropdownMenuItem className="text-slate-300 focus:bg-slate-800">
-                          <Terminal className="h-3.5 w-3.5 mr-2" />
-                          Console
+                        <DropdownMenuItem
+                          className="text-slate-300 focus:bg-slate-800"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSelectSandbox(sandbox);
+                          }}
+                        >
+                          <Info className="h-3.5 w-3.5 mr-2" />
+                          Details
                         </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>

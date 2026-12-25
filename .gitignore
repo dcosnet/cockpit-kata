@@ -1,0 +1,4 @@
+node_modules/
+cockpit-kata/dist/
+cockpit-kata/.test-build/
+*.log

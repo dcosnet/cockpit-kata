@@ -2,14 +2,16 @@
 # ============================================================================
 # cockpit-kata-containers — Automated Installer
 #
-# Detects the host OS, installs all required dependencies, builds the Cockpit
-# module, deploys it, and starts/restarts required services.
+# Detects the host OS, installs the required packages, builds the Cockpit
+# module and deploys it. Services are left as they are unless
+# --enable-services is given.
 #
 # Usage:
-#   sudo ./installer.sh              # Full install
-#   sudo ./installer.sh --dev        # Standalone dev mode only (no Cockpit)
-#   sudo ./installer.sh --uninstall  # Remove the module
-#   ./installer.sh --check           # Check prerequisites without installing
+#   sudo ./installer.sh                    # Install packages, build, deploy
+#   sudo ./installer.sh --enable-services  # ...and enable cockpit.socket,
+#                                          #    containerd and libvirtd
+#   sudo ./installer.sh --uninstall        # Remove the module and CLI tools
+#   ./installer.sh --check                 # Check prerequisites only
 #
 # Supported OS families:
 #   - RHEL / Fedora / CentOS Stream / Rocky / Alma
@@ -34,9 +36,9 @@ COCKPIT_MODULE_DIR="${SCRIPT_DIR}/cockpit-kata"
 COCKPIT_INSTALL_DIR="/usr/share/cockpit/kata"
 KATA_MONITOR_PORT="${KATA_MONITOR_PORT:-8090}"
 KATA_MONITOR_ADDR="${KATA_MONITOR_ADDR:-127.0.0.1}"
-MODE="full"          # full | dev | uninstall | check
-LOG_FILE="/tmp/cockpit-kata-install.log"
-CRICTL_VERSION="1.28.0"
+MODE="full"          # full | uninstall | check
+ENABLE_SERVICES=false
+LOG_FILE=""
 
 # ─── Helpers ────────────────────────────────────────────────────────────────
 log()      { echo -e "${GREEN}[cockpit-kata]${NC} $*"; }
@@ -63,17 +65,17 @@ run_cmd_verbose() {
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --dev)        MODE="dev"; shift ;;
+      --enable-services) ENABLE_SERVICES=true; shift ;;
       --uninstall)  MODE="uninstall"; shift ;;
       --check)      MODE="check"; shift ;;
       --help|-h)
-        echo "Usage: sudo ./installer.sh [--dev|--uninstall|--check|--help]"
+        echo "Usage: sudo ./installer.sh [--enable-services|--uninstall|--check|--help]"
         echo ""
-        echo "  (default)    Full Cockpit module install"
-        echo "  --dev        Standalone dev mode only (no Cockpit required)"
-        echo "  --uninstall  Remove the Cockpit module"
-        echo "  --check      Check prerequisites without installing"
-        echo "  --help       Show this help"
+        echo "  (default)          Install packages, build and deploy the module"
+        echo "  --enable-services  Also enable and start cockpit.socket, containerd, libvirtd"
+        echo "  --uninstall        Remove the Cockpit module and the QCrows CLI tools"
+        echo "  --check            Check prerequisites without installing"
+        echo "  --help             Show this help"
         exit 0
         ;;
       *)  error "Unknown argument: $1"; exit 1 ;;
@@ -134,8 +136,17 @@ detect_os() {
 
 # ─── Version Comparison ────────────────────────────────────────────────────
 version_gte() {
-  # Returns 0 if $1 >= $2
-  printf '%s\n%s' "$1" "$2" | sort -V -C
+  # Returns 0 if $1 >= $2 (sort -C succeeds when the input is already ascending)
+  [[ -n "$1" ]] && printf '%s\n%s\n' "$2" "$1" | sort -V -C
+}
+
+# Version from a command's --version output: the first dotted number, or
+# the number after "Version:" (cockpit-bridge prints "Version: 374")
+version_of() {
+  local out
+  out="$("$@" 2>/dev/null || true)"
+  grep -oE '[0-9]+(\.[0-9]+)+' <<< "$out" | head -1 | grep . \
+    || sed -n 's/^Version: *\([0-9][0-9]*\).*/\1/p' <<< "$out" | head -1
 }
 
 # ─── Generic command check ─────────────────────────────────────────────────
@@ -153,31 +164,28 @@ check_command() {
     return 1
   fi
 
-  # No version constraint — just confirm presence
+  local cur_ver
+  cur_ver="$(version_of "$cmd" "$ver_flag" || true)"
+
+  # No version constraint: just confirm presence
   if [[ -z "$min_ver" ]]; then
-    local ver_str
-    ver_str=$("$cmd" $ver_flag 2>/dev/null | awk '{print $NF}' | tr -d ',' || echo "0")
-    log "${cmd}: ${ver_str}"
+    log "${cmd}: ${cur_ver:-present}"
     return 0
   fi
 
-  # Version-constrained check
-  local cur_ver
-  cur_ver=$("$cmd" $ver_flag 2>/dev/null | head -1 | awk '{print $2}' | tr -d 'v,' || echo "0")
   if version_gte "$cur_ver" "$min_ver"; then
     log "${cmd}: ${cur_ver} (>= ${min_ver} required)"
     return 0
   else
-    warn "${cmd}: ${cur_ver} found but < ${min_ver} required"
+    warn "${cmd}: ${cur_ver:-unknown version} found but >= ${min_ver} required"
     return 1
   fi
 }
 
 # ─── Prerequisite Checks ───────────────────────────────────────────────────
 check_root() {
-  if [[ $EUID -ne 0 && "$MODE" != "check" && "$MODE" != "dev" ]]; then
+  if [[ $EUID -ne 0 && "$MODE" != "check" ]]; then
     error "This installer must be run as root for Cockpit module installation."
-    error "Use --dev for standalone development mode (no root required)."
     exit 1
   fi
 }
@@ -257,15 +265,13 @@ run_all_checks() {
   fi
 }
 
-# ─── crictl installation (shared across all OS families) ────────────────────
+# ─── crictl ─────────────────────────────────────────────────────────────────
+# Not downloaded here: crictl comes from the distribution (cri-tools) or is
+# built from source (https://github.com/kubernetes-sigs/cri-tools).
 install_crictl() {
   command -v crictl &>/dev/null && return 0
-
-  info "Installing crictl v${CRICTL_VERSION}..."
-  run_cmd curl -Lo /tmp/crictl.tar.gz \
-    "https://github.com/kubernetes-sigs/cri-tools/releases/download/v${CRICTL_VERSION}/crictl-v${CRICTL_VERSION}-linux-amd64.tar.gz"
-  run_cmd tar -xzf /tmp/crictl.tar.gz -C /usr/local/bin crictl
-  run_cmd rm -f /tmp/crictl.tar.gz
+  warn "crictl not found: install your distribution's cri-tools package, or build it from"
+  warn "  https://github.com/kubernetes-sigs/cri-tools (make && make install). The Sandboxes view needs it."
 }
 
 # ─── Package Installation ──────────────────────────────────────────────────
@@ -286,12 +292,8 @@ install_packages_rhel() {
     libvirt
   )
 
-  # Add Kata Containers repo if kata-runtime is missing
-  if ! command -v kata-runtime &>/dev/null; then
-    info "kata-runtime not found — adding Kata Containers repo..."
-    command -v dnf copr &>/dev/null && run_cmd dnf copr enable -y @katacontainers/kata-containers || true
-    pkgs+=(kata-containers-runtime)
-  fi
+  # Fedora ships Kata Containers in its own repositories
+  command -v kata-runtime &>/dev/null || pkgs+=(kata-containers)
 
   run_cmd dnf install -y "${pkgs[@]}"
   install_crictl
@@ -311,19 +313,9 @@ install_packages_debian() {
     libvirt-daemon-system
   )
 
-  # Add Kata Containers apt repo if kata-runtime is missing
   if ! command -v kata-runtime &>/dev/null; then
-    info "kata-runtime not found — adding Kata Containers apt repo..."
-    local kata_repo_key="https://packages.katacontainers.io/kata-containers.repo.key"
-    local kata_repo_url="https://packages.katacontainers.io/stable/debian"
-
-    run_cmd curl -Lo /usr/share/keyrings/kata-containers.gpg "$kata_repo_key" || true
-    if [[ -f /usr/share/keyrings/kata-containers.gpg ]]; then
-      echo "deb [signed-by=/usr/share/keyrings/kata-containers.gpg] $kata_repo_url /" \
-        > /etc/apt/sources.list.d/kata-containers.list
-      run_cmd apt-get update -y
-    fi
-    pkgs+=(kata-containers-runtime)
+    warn "kata-runtime not found: Debian/Ubuntu do not package it; build it from source:"
+    warn "  https://github.com/kata-containers/kata-containers/blob/main/docs/install/README.md"
   fi
 
   run_cmd apt-get install -y "${pkgs[@]}"
@@ -363,7 +355,7 @@ install_packages_arch() {
   )
 
   if ! command -v kata-runtime &>/dev/null; then
-    warn "kata-runtime: Install from AUR (e.g., kata-containers-bin) or build from source."
+    warn "kata-runtime: build it from source (the AUR kata-containers PKGBUILD or upstream)."
     warn "See: https://github.com/kata-containers/kata-containers/blob/main/docs/install/README.md"
   fi
 
@@ -400,58 +392,34 @@ install_packages() {
 }
 
 # ─── Service Management ────────────────────────────────────────────────────
+# Services stay as the administrator left them; --enable-services opts in.
+SERVICES=(cockpit.socket containerd.service libvirtd.service)
+
 enable_services() {
-  log "Enabling and starting services..."
-
-  # Cockpit socket
-  if systemctl list-unit-files cockpit.socket &>/dev/null; then
-    run_cmd_verbose systemctl enable --now cockpit.socket
-    log "Cockpit socket enabled (https://localhost:9090)"
-  else
-    warn "cockpit.socket not found — Cockpit may need manual service start"
+  local unit
+  if [[ "$ENABLE_SERVICES" != "true" ]]; then
+    info "Services were not changed. To enable them:"
+    for unit in "${SERVICES[@]}"; do
+      echo -e "  ${CYAN}systemctl enable --now ${unit}${NC}"
+    done
+    return 0
   fi
 
-  # libvirtd (for QEMU backend)
-  if systemctl list-unit-files libvirtd.service &>/dev/null; then
-    run_cmd_verbose systemctl enable --now libvirtd
-    log "libvirtd started"
-  fi
-
-  # containerd
-  if systemctl list-unit-files containerd.service &>/dev/null; then
-    run_cmd_verbose systemctl enable --now containerd
-    log "containerd started"
-  else
-    warn "containerd.service not found — install containerd for CRI support"
-  fi
-
-  # KVM kernel modules
-  if [[ ! -e /dev/kvm ]]; then
-    info "Attempting to load KVM kernel module..."
-    modprobe kvm_intel 2>/dev/null || modprobe kvm_amd 2>/dev/null || warn "Could not load KVM module"
-    if [[ -e /dev/kvm ]]; then
-      log "KVM module loaded successfully"
+  for unit in "${SERVICES[@]}"; do
+    if systemctl list-unit-files "$unit" &>/dev/null; then
+      run_cmd_verbose systemctl enable --now "$unit"
     else
-      warn "KVM still not available — hardware virtualization may be disabled in BIOS"
+      warn "${unit} not installed"
     fi
-  fi
+  done
 
-  # kata-monitor (optional)
-  if command -v kata-monitor &>/dev/null; then
-    if ! curl -sf "http://${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}/metrics" >/dev/null 2>&1; then
-      info "Starting kata-monitor on ${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}..."
-      nohup kata-monitor --listen-address "${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}" \
-        >/tmp/kata-monitor.log 2>&1 &
-      sleep 2
-      if curl -sf "http://${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}/metrics" >/dev/null 2>&1; then
-        log "kata-monitor started successfully"
-      else
-        warn "kata-monitor did not start — metrics will be unavailable"
-      fi
-    fi
-  else
-    warn "kata-monitor not found — install kata-containers for metrics support"
-  fi
+  [[ -e /dev/kvm ]] || warn "/dev/kvm missing: load kvm_intel or kvm_amd and enable VT-x/AMD-V in firmware"
+}
+
+kata_monitor_hint() {
+  check_kata_monitor && return 0
+  info "Metrics need kata-monitor, which this installer does not start. Run it as root with:"
+  echo -e "  ${CYAN}kata-monitor --listen-address ${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}${NC}"
 }
 
 # ─── Build & Deploy ────────────────────────────────────────────────────────
@@ -497,7 +465,7 @@ build_cockpit_module() {
   cd "$COCKPIT_MODULE_DIR"
 
   log "Installing build dependencies..."
-  run_cmd npm install
+  run_cmd npm ci
 
   log "Building production bundle..."
   run_cmd npm run build
@@ -532,21 +500,6 @@ deploy_cockpit_module() {
   log "Module deployed to ${COCKPIT_INSTALL_DIR}"
 }
 
-build_standalone() {
-  log "Setting up standalone development mode..."
-
-  if [[ ! -f "${SCRIPT_DIR}/package.json" ]]; then
-    error "package.json not found in ${SCRIPT_DIR}"
-    exit 1
-  fi
-
-  cd "$SCRIPT_DIR"
-  run_cmd npm install
-
-  log "Standalone mode ready. Run: npm run dev"
-  log "Then open http://localhost:3000"
-}
-
 # ─── Uninstall ─────────────────────────────────────────────────────────────
 do_uninstall() {
   separator
@@ -565,13 +518,6 @@ do_uninstall() {
   if [[ -L "$dev_link" ]]; then
     rm -f "$dev_link"
     log "Removed dev symlink ${dev_link}"
-  fi
-
-  # Stop kata-monitor if we started it
-  if pgrep -f "kata-monitor.*${KATA_MONITOR_PORT}" &>/dev/null; then
-    info "Stopping kata-monitor..."
-    pkill -f "kata-monitor.*${KATA_MONITOR_PORT}" || true
-    log "kata-monitor stopped"
   fi
 
   # Remove QCrows CLI tools
@@ -627,7 +573,8 @@ main() {
   echo -e "${BLUE}  ╚══════════════════════════════════════════════╝${NC}"
   echo ""
 
-  # Initialize log
+  # Private log file (never a fixed name in /tmp)
+  LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/cockpit-kata-install.XXXXXX.log")"
   echo "=== Cockpit Kata Containers Install Log ===" > "$LOG_FILE"
   echo "Date: $(date)" >> "$LOG_FILE"
   echo "Mode: ${MODE}" >> "$LOG_FILE"
@@ -645,19 +592,6 @@ main() {
     uninstall)
       check_root
       do_uninstall
-      exit 0
-      ;;
-    dev)
-      info "=== Standalone Development Mode ==="
-      run_all_checks
-      build_standalone
-      echo ""
-      log "Setup complete! Run the following to start:"
-      echo ""
-      echo -e "  ${CYAN}cd ${SCRIPT_DIR}${NC}"
-      echo -e "  ${CYAN}npm run dev${NC}"
-      echo ""
-      echo -e "  Open ${CYAN}http://localhost:3000${NC} in your browser."
       exit 0
       ;;
     full)
@@ -682,7 +616,7 @@ main() {
   install_packages
 
   separator
-  info "Step 3/6: Enabling services"
+  info "Step 3/6: Services"
   separator
   enable_services
 
@@ -706,6 +640,7 @@ main() {
   info "Optional: Setting up Kubernetes RuntimeClasses"
   separator
   setup_runtime_classes
+  kata_monitor_hint
 
   # Final summary
   echo ""
@@ -715,7 +650,7 @@ main() {
   echo ""
   echo -e "  Cockpit:       ${CYAN}https://localhost:9090${NC}"
   echo -e "  Module path:   ${CYAN}${COCKPIT_INSTALL_DIR}${NC}"
-  echo -e "  kata-monitor:  ${CYAN}http://${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}${NC}"
+  echo -e "  kata-monitor:  ${CYAN}${KATA_MONITOR_ADDR}:${KATA_MONITOR_PORT}${NC} (metrics)"
   echo -e "  Install log:   ${CYAN}${LOG_FILE}${NC}"
   echo ""
   echo -e "  Open Cockpit and navigate to ${GREEN}Kata Containers${NC} in the sidebar."

@@ -13,7 +13,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import "./globals.css";
-import { KataModule } from "./components/kata/KataModule";
+import { KataModule } from "@/components/kata/KataModule";
 
 const container = document.getElementById("kata-app");
 if (container) {

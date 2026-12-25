@@ -76,6 +76,26 @@ declare module "cockpit" {
     catch(onRejected: (error: Error) => void): HttpRequest;
   }
 
+  // ─── channel ──────────────────────────────────────────────────────
+  // cockpit.channel(options) → Channel; used with payload "fsreplace1"
+  // to stream a file to the host.
+  export function channel(options: Record<string, unknown>): Channel;
+
+  export interface ChannelCloseOptions {
+    problem?: string;
+    message?: string;
+    [key: string]: unknown;
+  }
+
+  export interface Channel {
+    send(data: string | Uint8Array): void;
+    control(options: Record<string, unknown>): void;
+    close(options?: string | Record<string, unknown>): void;
+    addEventListener(event: "close", cb: (ev: unknown, options: ChannelCloseOptions) => void): void;
+    addEventListener(event: "control" | "ready", cb: (ev: unknown, options: Record<string, unknown>) => void): void;
+    removeEventListener(event: string, cb: (...args: never[]) => void): void;
+  }
+
   // ─── dbus ─────────────────────────────────────────────────────────
   export function dbus(name: string, options?: DbusOptions): DbusClient;
 

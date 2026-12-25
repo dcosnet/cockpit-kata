@@ -4,57 +4,73 @@ import React, { useState, useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
+import { Card, CardContent } from "@/components/ui/card";
 import {
   Activity,
   Cpu,
   HardDrive,
   Wifi,
   Loader2,
-  AlertTriangle,
   Server,
   RefreshCw,
   Radio,
 } from "lucide-react";
 import {
-  fetchSandboxes,
-  fetchSandboxMetrics,
   type Sandbox,
   type SandboxMetrics,
-} from "@/lib/kata-mock";
+} from "@/lib/kata-types";
+import { errorText, fetchSandboxes, fetchSandboxMetrics, probeKataMonitor } from "@/lib/backend/adapter";
+
+const REFRESH_MS = 10000;
+const HISTORY_POINTS = 30;
 
 export function MetricsDashboard() {
   const [sandboxes, setSandboxes] = useState<Sandbox[]>([]);
   const [metricsMap, setMetricsMap] = useState<Record<string, SandboxMetrics>>({});
   const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
   const [kataMonitorRunning, setKataMonitorRunning] = useState(true);
   const [lastRefresh, setLastRefresh] = useState<Date>(new Date());
+  const [totals, setTotals] = useState<Array<{ cpu: number; mem: number }>>([]);
 
   const loadData = React.useCallback(async () => {
-    setLoading(true);
-    const sbxData = await fetchSandboxes();
-    setSandboxes(sbxData);
+    try {
+      const [sbxData, monitorUp] = await Promise.all([fetchSandboxes(), probeKataMonitor()]);
+      setSandboxes(sbxData);
+      setListError(null);
+      setKataMonitorRunning(monitorUp);
+      if (!monitorUp) return;
 
-    const running = sbxData.filter((s) => s.status === "running");
-    const metricsResults: Record<string, SandboxMetrics> = {};
-    for (const sbx of running) {
-      const m = await fetchSandboxMetrics(sbx.id);
-      if (m) metricsResults[sbx.id] = m;
+      const running = sbxData.filter((s) => s.status === "running");
+      const results = await Promise.allSettled(running.map((s) => fetchSandboxMetrics(s.id)));
+      const metricsResults: Record<string, SandboxMetrics> = {};
+      results.forEach((r, i) => {
+        if (r.status === "fulfilled" && r.value) metricsResults[running[i].id] = r.value;
+      });
+      setMetricsMap(metricsResults);
+      const all = Object.values(metricsResults);
+      setTotals((prev) =>
+        [
+          ...prev,
+          {
+            cpu: all.reduce((sum, m) => sum + (m.cpuUsagePercent ?? 0), 0),
+            mem: all.reduce((sum, m) => sum + m.memoryUsageMB, 0),
+          },
+        ].slice(-HISTORY_POINTS)
+      );
+    } catch (err: unknown) {
+      setListError(errorText(err));
+    } finally {
+      setLastRefresh(new Date());
+      setLoading(false);
     }
-    setMetricsMap(metricsResults);
-    setLastRefresh(new Date());
-    setLoading(false);
   }, []);
 
+  // Periodic refresh: CPU usage is the difference between two samples.
   useEffect(() => {
-    let cancelled = false;
-    const init = async () => {
-      if (cancelled) return;
-      await loadData();
-    };
-    init();
-    return () => { cancelled = true; };
+    loadData();
+    const timer = setInterval(loadData, REFRESH_MS);
+    return () => clearInterval(timer);
   }, [loadData]);
 
   const formatBytes = (bytes: number) => {
@@ -64,28 +80,16 @@ export function MetricsDashboard() {
   };
 
   const runningSandboxes = sandboxes.filter((s) => s.status === "running");
-
-  // Aggregate metrics
-  const totalCpu = runningSandboxes.reduce((sum, s) => {
-    const m = metricsMap[s.id];
-    return sum + (m?.cpuUsagePercent || 0);
-  }, 0);
-  const totalMemory = runningSandboxes.reduce((sum, s) => {
-    const m = metricsMap[s.id];
-    return sum + (m?.memoryUsageMB || 0);
-  }, 0);
-  const totalRx = runningSandboxes.reduce((sum, s) => {
-    const m = metricsMap[s.id];
-    return sum + (m?.networkRxBytes || 0);
-  }, 0);
-  const totalTx = runningSandboxes.reduce((sum, s) => {
-    const m = metricsMap[s.id];
-    return sum + (m?.networkTxBytes || 0);
-  }, 0);
+  const sum = (pick: (m: SandboxMetrics) => number) =>
+    runningSandboxes.reduce((acc, s) => acc + (metricsMap[s.id] ? pick(metricsMap[s.id]) : 0), 0);
+  const totalCpu = sum((m) => m.cpuUsagePercent ?? 0);
+  const totalMemory = sum((m) => m.memoryUsageMB);
+  const totalRx = sum((m) => m.networkRxBytes);
+  const totalTx = sum((m) => m.networkTxBytes);
 
   // Simple sparkline component
   const Sparkline = ({ data, color }: { data: { value: number }[]; color: string }) => {
-    if (data.length === 0) return null;
+    if (data.length < 2) return null;
     const max = Math.max(...data.map((d) => d.value));
     const min = Math.min(...data.map((d) => d.value));
     const range = max - min || 1;
@@ -121,6 +125,21 @@ export function MetricsDashboard() {
     );
   }
 
+  if (listError) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <div className="flex flex-col items-center gap-2 max-w-lg text-center">
+          <span className="text-sm text-red-400">Could not list Kata sandboxes</span>
+          <span className="text-xs text-slate-400 font-mono break-all">{listError}</span>
+          <Button variant="outline" className="mt-2 border-slate-700 text-slate-400" onClick={() => loadData()}>
+            <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
+            Retry
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
   // Empty state: kata-monitor not running
   if (!kataMonitorRunning) {
     return (
@@ -150,7 +169,7 @@ export function MetricsDashboard() {
             <Button
               variant="outline"
               className="mt-4 border-slate-700 text-slate-400"
-              onClick={() => setKataMonitorRunning(true)}
+              onClick={() => loadData()}
             >
               <RefreshCw className="h-3.5 w-3.5 mr-1.5" />
               Check Again
@@ -192,26 +211,22 @@ export function MetricsDashboard() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {[
           {
-            label: "Total CPU Usage",
+            label: "Hypervisor CPU (sum)",
             value: `${totalCpu.toFixed(1)}%`,
             icon: Cpu,
             color: "text-cyan-400",
-            sparkData: Object.values(metricsMap).map((m) => ({
-              value: m.cpuUsagePercent,
-            })),
+            sparkData: totals.map((t) => ({ value: t.cpu })),
             sparkColor: "#22d3ee",
           },
           {
-            label: "Total Memory",
+            label: "Hypervisor RSS (sum)",
             value:
               totalMemory >= 1024
                 ? `${(totalMemory / 1024).toFixed(1)} GiB`
                 : `${totalMemory.toFixed(0)} MiB`,
             icon: HardDrive,
             color: "text-violet-400",
-            sparkData: Object.values(metricsMap).map((m) => ({
-              value: m.memoryUsageMB,
-            })),
+            sparkData: totals.map((t) => ({ value: t.mem })),
             sparkColor: "#a78bfa",
           },
           {
@@ -291,28 +306,20 @@ export function MetricsDashboard() {
                         {sbx.runtimeClass}
                       </code>
                     </div>
-                    {m.vmmApiErrors > 0 && (
-                      <Badge
-                        variant="outline"
-                        className="text-[10px] px-1.5 py-0 border-red-700/50 text-red-400"
-                      >
-                        <AlertTriangle className="h-3 w-3 mr-1" />
-                        {m.vmmApiErrors} API errors
-                      </Badge>
-                    )}
+
                   </div>
                   <div className="grid grid-cols-4 gap-4">
                     <div>
                       <p className="text-[10px] text-slate-500 mb-1">CPU</p>
                       <div className="flex items-center gap-2">
                         <p className="text-sm font-semibold text-cyan-400">
-                          {m.cpuUsagePercent.toFixed(1)}%
+                          {m.cpuUsagePercent === null ? "…" : `${m.cpuUsagePercent.toFixed(1)}%`}
                         </p>
                         <div className="flex-1 h-1.5 rounded-full bg-slate-800 overflow-hidden">
                           <div
                             className="h-full rounded-full bg-cyan-500"
                             style={{
-                              width: `${Math.min(100, m.cpuUsagePercent)}%`,
+                              width: `${Math.min(100, m.cpuUsagePercent ?? 0)}%`,
                             }}
                           />
                         </div>
@@ -321,16 +328,16 @@ export function MetricsDashboard() {
                     <div>
                       <p className="text-[10px] text-slate-500 mb-1">Memory</p>
                       <p className="text-sm font-semibold text-violet-400">
-                        {m.memoryUsageMB}{" "}
+                        {m.memoryUsageMB.toFixed(0)}{" "}
                         <span className="text-slate-600 font-normal">
-                          / {m.memoryLimitMB} MiB
+                          {m.memoryLimitMB ? `/ ${m.memoryLimitMB.toFixed(0)} ` : ""}MiB
                         </span>
                       </p>
                     </div>
                     <div>
-                      <p className="text-[10px] text-slate-500 mb-1">VMM Calls</p>
+                      <p className="text-[10px] text-slate-500 mb-1">Threads / fds</p>
                       <p className="text-sm font-semibold text-amber-400">
-                        {m.vmmApiCalls.toLocaleString()}
+                        {m.vmmThreads} / {m.vmmOpenFds}
                       </p>
                     </div>
                     <div>

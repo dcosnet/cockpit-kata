@@ -554,12 +554,12 @@ resolve_kernel_modules() {
   # Determine kernel version from the bundled kernel
   local kernel_version
   kernel_version="$(strings "${EXTRACT_DIR}/kernel/vmlinuz" "${EXTRACT_DIR}/kernel/vmlinux" 2>/dev/null \
-    | grep -oP '^\d+\.\d+\.\d+' | head -1 || true)"
+    | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
 
   if [[ -z "$kernel_version" ]]; then
     # Fallback: extract from kernel config
     kernel_version="$(grep "^CONFIG_VERSION_SIGNATURE=" "$kernel_config" 2>/dev/null \
-      | grep -oP '\d+\.\d+\.\d+' | head -1 || true)"
+      | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)"
   fi
 
   if [[ -z "$kernel_version" ]]; then
@@ -835,7 +835,7 @@ copy_required_libs() {
     local file
     for file in "${elf_files[@]}"; do
       local libs
-      libs="$(ldd "$file" 2>/dev/null | grep -oP '/[^ ]+\.so[^ ]*' || true)"
+      libs="$(ldd "$file" 2>/dev/null | grep -oE '/[^ ]+\.so[^ ]*' || true)"
       local lib
       for lib in $libs; do
         lib_set+=("$lib")
@@ -1078,7 +1078,7 @@ EOF
   if [[ -f "${rootfs_dir}/etc/resolv.conf" ]]; then
     cp "${rootfs_dir}/etc/resolv.conf" "${initrd_root}/etc/resolv.conf"
   else
-    echo "nameserver 8.8.8.8" > "${initrd_root}/etc/resolv.conf"
+    : > "${initrd_root}/etc/resolv.conf"  # filled by the Kata runtime at sandbox start
   fi
 
   # ── Copy /etc/passwd and /etc/group (minimal) ────────────────────────
@@ -1247,12 +1247,15 @@ update_qcrows_inplace() {
   (cd "$staging" && find . -type f ! -name "hashes.sha256" -print0 | sort -z | xargs -0 sha256sum) \
     > "${staging}/hashes.sha256"
 
-  # Rebuild the archive
+  # Rebuild the archive — same reproducible, spec-strict emission as
+  # qcrows-pack (PAX, mtime 0, uid/gid 0, gzip -n) so in-place regen
+  # never changes the archive's format characteristics.
   local backup="${qcrows_file}.bak"
   cp "$qcrows_file" "$backup"
   log "Backup created: ${backup}"
 
-  (cd "$staging" && tar czf - ./*) > "$qcrows_file"
+  (cd "$staging" && tar --format=pax --mtime=@0 --owner=0 --group=0 \
+      --numeric-owner -cf - ./*) | gzip -n > "$qcrows_file"
 
   log "QCrows bundle updated: ${qcrows_file}"
 }
@@ -1282,7 +1285,7 @@ print_summary() {
   echo -e "  Next steps:"
   echo -e "    ${CYAN}qcrows-verify ${INPUT}${NC}"
   echo -e "    ${CYAN}qcrows-export --format qcow2 ${INPUT} -o disk.qcow2${NC}"
-  echo -e "    ${CYAN}qcrows-export --format pxe ${INPUT} --server-ip 192.168.1.1${NC}"
+  echo -e "    ${CYAN}qcrows-export --format pxe ${INPUT} -o /srv/tftp${NC}"
   echo ""
 }
 

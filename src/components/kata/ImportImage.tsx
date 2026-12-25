@@ -21,18 +21,15 @@ import {
   CheckCircle2,
   XCircle,
   Trash2,
-  Download,
   Loader2,
   Info,
   Package,
   Cpu,
   Radio,
   Settings2,
-  ChevronRight,
+  MinusCircle,
 } from "lucide-react";
 import {
-  fetchImportedImages,
-  fetchQCrowsImages,
   type ImportedImage,
   type QCrowsImage,
   type QCrowsMetadata,
@@ -43,8 +40,29 @@ import {
   IMPORT_VALIDATION_RULES,
   QCROWS_VALIDATION_STEPS,
   KATA_REQUIRED_KERNEL_OPTIONS,
-} from "@/lib/kata-mock";
-import { pushViaPXE, checkPXEStatus, type PXEStatus } from "@/lib/backend/adapter";
+} from "@/lib/kata-types";
+import {
+  archMatches,
+  checkPXEStatus,
+  deleteImage,
+  deleteQCrowsArchive,
+  discardStaging,
+  errorText,
+  fetchImportedImages,
+  fetchQCrowsImages,
+  importImage,
+  importQCrowsArchive,
+  inspectQCrows,
+  pushViaPXE,
+  stageUpload,
+  validateImage,
+  type CheckStatus,
+  type ImageValidation,
+  type PXEStatus,
+  type QCrowsImportResult,
+  type QCrowsInspection,
+  type StagedFile,
+} from "@/lib/backend/adapter";
 
 type ImportStep = "select" | "configure" | "validate" | "complete";
 type ImportMode = "rootfs" | "initrd" | "qcrows";
@@ -56,29 +74,68 @@ const HYPERVISOR_OPTIONS = [
   { id: "dragonball", label: "Dragonball", description: "Kata built-in VMM, startvm mode" },
 ];
 
+const CHECK_ICONS: Record<CheckStatus, React.ElementType> = {
+  pass: CheckCircle2,
+  warn: AlertTriangle,
+  fail: XCircle,
+  skip: MinusCircle,
+};
+const CHECK_COLORS: Record<CheckStatus, string> = {
+  pass: "text-emerald-400",
+  warn: "text-amber-400",
+  fail: "text-red-400",
+  skip: "text-slate-600",
+};
+
+const QCROWS_NAME = /\.qcrows(\.tar)?(\.gz)?$/i;
+const MIB = 1024 * 1024;
+
+/** Turns the pre-import inspection into the validation shape the wizard shows. */
+function qcrowsVerdict(inspection: QCrowsInspection): ImageValidation {
+  const out = inspection.verifyOutput;
+  const meta = inspection.image.metadata;
+  const verifyErrors = inspection.verifyPassed ? [] : out.filter((l) => /FAIL|ERROR/.test(l));
+  if (!inspection.verifyPassed && verifyErrors.length === 0) verifyErrors.push(out[out.length - 1] ?? "qcrows-verify failed");
+  const errors = [
+    ...verifyErrors,
+    ...(archMatches(meta.arch, inspection.hostArch) ? [] : [`Image is for ${meta.arch}; this host is ${inspection.hostArch}`]),
+    ...inspection.rootfsChecks.filter((c) => c.status === "fail").map((c) => `rootfs: ${c.detail}`),
+  ];
+  const warnings = [
+    ...out.filter((l) => /WARN/.test(l)),
+    ...inspection.rootfsChecks.filter((c) => c.status === "warn").map((c) => `rootfs: ${c.detail}`),
+    ...(meta.kernelIncluded && !meta.kernelConfigValid ? ["kernel/config is missing required Kata options"] : []),
+    ...(inspection.profiles.length
+      ? []
+      : [`None of ${meta.hypervisors.join(", ") || "the listed hypervisors"} has a Kata profile on this host: files are installed, no profile is changed`]),
+  ];
+  return { valid: errors.length === 0, errors, warnings, checks: inspection.rootfsChecks };
+}
+
 export function ImportImage() {
   const [images, setImages] = useState<ImportedImage[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [step, setStep] = useState<ImportStep>("select");
   const [imageType, setImageType] = useState<"rootfs" | "initrd">("rootfs");
   const [importMode, setImportMode] = useState<ImportMode>("rootfs");
   const [qcrowsImages, setQcrowsImages] = useState<QCrowsImage[]>([]);
   const [qcrowsMetadata, setQcrowsMetadata] = useState<QCrowsMetadata | null>(null);
   const [qcrowsMenu, setQcrowsMenu] = useState<QCrowsMenuEntry | null>(null);
+  const [qcrowsInspection, setQcrowsInspection] = useState<QCrowsInspection | null>(null);
+  const [qcrowsResult, setQcrowsResult] = useState<QCrowsImportResult | null>(null);
   const [qcrowsValidating, setQcrowsValidating] = useState(false);
   const [qcrowsValidationStep, setQcrowsValidationStep] = useState(0);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [staged, setStaged] = useState<StagedFile | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [imageName, setImageName] = useState("");
   const [selectedHypervisors, setSelectedHypervisors] = useState<string[]>(["qemu", "cloud-hypervisor"]);
   const [dragOver, setDragOver] = useState(false);
   const [validating, setValidating] = useState(false);
   const [importing, setImporting] = useState(false);
-  const [importProgress, setImportProgress] = useState(0);
-  const [validationResult, setValidationResult] = useState<{
-    valid: boolean;
-    errors: string[];
-    warnings: string[];
-  } | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [validationResult, setValidationResult] = useState<ImageValidation | null>(null);
   const [importedResult, setImportedResult] = useState<ImportedImage | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -90,189 +147,164 @@ export function ImportImage() {
   const [pxePushing, setPxePushing] = useState(false);
   const [pxeResult, setPxeResult] = useState<PXEPushResult | null>(null);
 
-  // Load existing images
-  React.useEffect(() => {
-    fetchImportedImages().then((data) => {
-      setImages(data);
-      setLoading(false);
-    });
-    fetchQCrowsImages().then((data) => {
-      setQcrowsImages(data);
-    });
+  const refreshLists = useCallback(() => {
+    setLoadError(null);
+    return Promise.all([fetchImportedImages().then(setImages), fetchQCrowsImages().then(setQcrowsImages)])
+      .catch((err: unknown) => setLoadError(errorText(err)))
+      .finally(() => setLoading(false));
   }, []);
 
-  const handleFileDrop = useCallback((e: React.DragEvent) => {
+  React.useEffect(() => {
+    refreshLists();
+  }, [refreshLists]);
+
+  /** Drops the host copy of an upload that will not be imported. */
+  const dropStaged = useCallback((upload: StagedFile | null) => {
+    if (upload) discardStaging(upload.dir).catch(() => undefined);
+  }, []);
+
+  const chooseFile = useCallback(
+    (file: File | undefined) => {
+      if (!file) return;
+      dropStaged(staged);
+      setStaged(null);
+      setSelectedFile(file);
+      if (QCROWS_NAME.test(file.name)) {
+        setImportMode("qcrows");
+      } else {
+        setImageName(file.name.replace(/\.(tar\.(gz|xz|zst)|tgz|img|cpio(\.(gz|lz4|xz|zst))?|lz4)$/i, ""));
+      }
+    },
+    [staged, dropStaged]
+  );
+
+  const handleFileDrop = (e: React.DragEvent) => {
     e.preventDefault();
     setDragOver(false);
-    const file = e.dataTransfer.files[0];
-    if (file) {
-      setSelectedFile(file);
-      // Auto-detect QCrows vs raw image
-      if (file.name.endsWith(".qcrows") || file.name.endsWith(".qcrows.gz") || file.name.endsWith(".qcrows.tar.gz")) {
-        setImportMode("qcrows");
-      } else {
-        setImageName(file.name.replace(/\.(tar\.gz|tgz|img|cpio\.gz|lz4)$/i, ""));
-      }
-    }
-  }, []);
+    chooseFile(e.dataTransfer.files[0]);
+  };
 
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setSelectedFile(file);
-      if (file.name.endsWith(".qcrows") || file.name.endsWith(".qcrows.gz") || file.name.endsWith(".qcrows.tar.gz")) {
-        setImportMode("qcrows");
-      } else {
-        setImageName(file.name.replace(/\.(tar\.gz|tgz|img|cpio\.gz|lz4)$/i, ""));
-      }
-    }
-  }, []);
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => chooseFile(e.target.files?.[0]);
+
+  /** Uploads the selected file once; later steps reuse the host copy. */
+  const ensureStaged = async (file: File): Promise<StagedFile> => {
+    if (staged) return staged;
+    const upload = await stageUpload(file, setUploadProgress);
+    setStaged(upload);
+    return upload;
+  };
+
+  const failValidation = (err: unknown) =>
+    setValidationResult({ valid: false, errors: [errorText(err)], warnings: [], checks: [] });
 
   const handleValidate = async () => {
     if (!selectedFile) return;
     setValidating(true);
     setStep("validate");
-
-    // Use the server-side validation API
+    setValidationResult(null);
     try {
-      const response = await fetch("/api/kata/validate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          fileName: selectedFile.name,
-          fileSize: selectedFile.size,
-          imageType,
-        }),
-      });
-      const result = await response.json();
-      setValidationResult({
-        valid: result.valid,
-        errors: result.errors || [],
-        warnings: result.warnings || [],
-      });
-    } catch {
-      // Fallback to client-side validation if API is unreachable
-      setValidationResult({
-        valid: true,
-        errors: [],
-        warnings: ["Server validation unavailable — using client-side checks only"],
-      });
+      const upload = await ensureStaged(selectedFile);
+      setValidationResult(await validateImage(upload.path, imageType));
+    } catch (err) {
+      failValidation(err);
+    } finally {
+      setUploadProgress(null);
+      setValidating(false);
     }
-    setValidating(false);
   };
 
   const handleImport = async () => {
-    if (!selectedFile) return;
+    if (!staged) return;
     setImporting(true);
+    setImportError(null);
     setStep("complete");
-
-    // Simulate progress while uploading
-    const interval = setInterval(() => {
-      setImportProgress((prev) => {
-        if (prev >= 90) {
-          clearInterval(interval);
-          return 90;
-        }
-        return prev + Math.random() * 15;
-      });
-    }, 200);
-
     try {
-      // Upload to the server-side API endpoint
-      const formData = new FormData();
-      formData.append("file", selectedFile);
-      formData.append("type", imageType);
-      formData.append("name", imageName);
-
-      const response = await fetch("/api/kata/upload", {
-        method: "POST",
-        body: formData,
-      });
-
-      const result = await response.json();
-      clearInterval(interval);
-
-      if (response.ok && result.image) {
-        const imported: ImportedImage = {
-          ...result.image,
-          hypervisorCompat: selectedHypervisors,
-        };
-        setImportProgress(100);
-        setImportedResult(imported);
-        setImages((prev) => [imported, ...prev]);
-      } else {
-        // Server returned validation errors or upload failed
-        clearInterval(interval);
-        setImportProgress(0);
-        setImportedResult({
-          id: `img-err-${Date.now()}`,
-          name: imageName,
-          type: imageType,
-          path: "",
-          sizeMB: Math.round(selectedFile.size / (1024 * 1024)),
-          createdAt: new Date().toISOString(),
-          validated: false,
-          validationErrors: result.errors || [result.error || "Upload failed"],
-          hypervisorCompat: [],
-        });
-      }
-    } catch {
-      // Network error — fallback to mock import
-      clearInterval(interval);
-      setImportProgress(100);
-      const fallback: ImportedImage = {
-        id: `img-${Date.now()}`,
-        name: imageName,
-        type: imageType,
-        path: `/usr/share/kata-containers/${selectedFile.name}`,
-        sizeMB: Math.round(selectedFile.size / (1024 * 1024)),
-        createdAt: new Date().toISOString(),
-        kernelVersion: "6.1.62",
-        agentVersion: "2.5.0",
-        hypervisorCompat: selectedHypervisors,
-        validated: true,
-      };
-      setImportedResult(fallback);
-      setImages((prev) => [fallback, ...prev]);
+      const imported = await importImage(staged.path, imageName || staged.name, imageType, selectedHypervisors);
+      dropStaged(staged);
+      setStaged(null);
+      setImportedResult(imported);
+      refreshLists();
+    } catch (err) {
+      setImportError(errorText(err));
+    } finally {
+      setImporting(false);
     }
-    setImporting(false);
+  };
+
+  const handleQcrowsValidate = async () => {
+    if (!selectedFile) return;
+    setQcrowsValidating(true);
+    setStep("validate");
+    setValidationResult(null);
+    try {
+      setQcrowsValidationStep(0);
+      const upload = await ensureStaged(selectedFile);
+      setUploadProgress(null);
+      setQcrowsValidationStep(1);
+      const inspection = await inspectQCrows(upload.path);
+      setQcrowsValidationStep(QCROWS_VALIDATION_STEPS.length);
+      setQcrowsInspection(inspection);
+      setQcrowsMetadata(inspection.image.metadata);
+      setQcrowsMenu(inspection.image.menu);
+      setValidationResult(qcrowsVerdict(inspection));
+    } catch (err) {
+      failValidation(err);
+    } finally {
+      setUploadProgress(null);
+      setQcrowsValidating(false);
+    }
+  };
+
+  const handleQcrowsImport = async () => {
+    if (!staged || !qcrowsMetadata) return;
+    setImporting(true);
+    setImportError(null);
+    setStep("complete");
+    try {
+      const result = await importQCrowsArchive(staged, qcrowsMetadata);
+      setStaged(null); // the import moves the archive and removes the staging directory
+      setQcrowsResult(result);
+      setImportedResult({
+        id: `qcr-${result.libraryPath}`,
+        name: qcrowsMetadata.name,
+        type: result.initrdPath ? "initrd" : "rootfs",
+        path: result.libraryPath,
+        sizeMB: Math.round(staged.size / MIB),
+        createdAt: new Date().toISOString(),
+        kernelVersion: qcrowsMetadata.kernelVersion || undefined,
+        agentVersion: qcrowsMetadata.agentVersion || undefined,
+        hypervisorCompat: qcrowsMetadata.hypervisors,
+        validated: true,
+      });
+      refreshLists();
+    } catch (err) {
+      setImportError(errorText(err));
+    } finally {
+      setImporting(false);
+    }
   };
 
   const handleReset = () => {
+    dropStaged(staged);
+    setStaged(null);
     setStep("select");
     setSelectedFile(null);
     setImageName("");
     setValidationResult(null);
     setImportedResult(null);
-    setImportProgress(0);
+    setImportError(null);
     setQcrowsMetadata(null);
     setQcrowsMenu(null);
+    setQcrowsInspection(null);
+    setQcrowsResult(null);
     setQcrowsValidationStep(0);
   };
 
-  // QCrows-specific validation with step-by-step progress
-  const handleQcrowsValidate = async () => {
-    if (!selectedFile) return;
-    setQcrowsValidating(true);
-    setStep("validate");
-
-    // Simulate step-by-step validation
-    for (let i = 0; i < QCROWS_VALIDATION_STEPS.length; i++) {
-      setQcrowsValidationStep(i);
-      await new Promise((r) => setTimeout(r, 300 + Math.random() * 400));
-    }
-
-    // Simulate parsing metadata from the archive
-    const result = await fetchQCrowsImages();
-    const mockQcr = result[0]; // Use first mock as parsed result
-    setQcrowsMetadata(mockQcr.metadata);
-    setQcrowsMenu(mockQcr.menu);
-    setValidationResult({
-      valid: true,
-      errors: [],
-      warnings: ["QCrows validation simulated in standalone mode — metadata parsed from archive"],
-    });
-    setQcrowsValidating(false);
+  const removeFromHost = (path: string, remove: () => Promise<void>) => {
+    if (!window.confirm(`Delete ${path} from the host?`)) return;
+    remove()
+      .then(refreshLists)
+      .catch((err: unknown) => setLoadError(errorText(err)));
   };
 
   const toggleHypervisor = (id: string) => {
@@ -285,10 +317,10 @@ export function ImportImage() {
   const openPXEDialog = async (image: QCrowsImage) => {
     setPxeTargetImage(image);
     setPxeResult(null);
+    setPxeStatus(null);
     setPxeConfig((prev) => ({ ...prev, label: `Kata ${image.metadata.name}` }));
     setPxeDialogOpen(true);
-    const status = await checkPXEStatus();
-    setPxeStatus(status);
+    checkPXEStatus().then(setPxeStatus, () => setPxeStatus(null));
   };
 
   const executePXEPush = async () => {
@@ -306,7 +338,7 @@ export function ImportImage() {
         initrdDest: null,
         rootfsDest: null,
         messages: [],
-        errors: [String(err)],
+        errors: [errorText(err)],
       });
     }
     setPxePushing(false);
@@ -467,6 +499,8 @@ export function ImportImage() {
                             className="text-slate-500 hover:text-red-400 h-6 text-xs"
                             onClick={(e) => {
                               e.stopPropagation();
+                              dropStaged(staged);
+                              setStaged(null);
                               setSelectedFile(null);
                             }}
                           >
@@ -605,7 +639,13 @@ export function ImportImage() {
                           </div>
                         ))}
                       </div>
-                      <Progress value={(qcrowsValidationStep / QCROWS_VALIDATION_STEPS.length) * 100} className="h-1.5" />
+                      <Progress
+                        value={uploadProgress ?? (qcrowsValidationStep / QCROWS_VALIDATION_STEPS.length) * 100}
+                        className="h-1.5"
+                      />
+                      {uploadProgress !== null && (
+                        <p className="text-xs text-slate-500">Uploading to the host: {uploadProgress}%</p>
+                      )}
                     </div>
                   ) : importMode === "qcrows" && qcrowsMetadata && validationResult ? (
                     <div className="space-y-4">
@@ -696,7 +736,11 @@ export function ImportImage() {
                       <div className="space-y-1">
                         {QCROWS_VALIDATION_STEPS.map((vs) => (
                           <div key={vs.id} className="flex items-center gap-2 text-xs">
-                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                            {validationResult.valid ? (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                            ) : (
+                              <XCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
+                            )}
                             <span className="text-slate-300">{vs.label}</span>
                             <span className="text-slate-600 ml-auto">{vs.description}</span>
                           </div>
@@ -752,6 +796,18 @@ export function ImportImage() {
                         </div>
                       )}
 
+                      {validationResult.errors.length > 0 && (
+                        <div className="space-y-1.5">
+                          <p className="text-xs text-red-400 font-medium">Cannot import:</p>
+                          {validationResult.errors.map((e, i) => (
+                            <div key={i} className="flex items-start gap-2 text-xs text-red-300 bg-red-900/10 rounded px-3 py-2">
+                              <XCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                              {e}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
                       {/* Warnings */}
                       {validationResult.warnings.length > 0 && (
                         <div className="space-y-1.5">
@@ -770,7 +826,8 @@ export function ImportImage() {
                           Cancel
                         </Button>
                         <Button
-                          onClick={handleImport}
+                          onClick={handleQcrowsImport}
+                          disabled={!validationResult.valid}
                           className="bg-amber-600 hover:bg-amber-700 text-white"
                         >
                           Import QCrows Image
@@ -780,7 +837,9 @@ export function ImportImage() {
                   ) : validating ? (
                     <div className="flex flex-col items-center justify-center py-8">
                       <Loader2 className="h-8 w-8 text-emerald-400 animate-spin mb-3" />
-                      <p className="text-sm text-slate-300">Validating image...</p>
+                      <p className="text-sm text-slate-300">
+                        {uploadProgress !== null ? `Uploading to the host: ${uploadProgress}%` : "Validating image..."}
+                      </p>
                       <p className="text-xs text-slate-500 mt-1">
                         Checking structure, kata-agent presence, and compatibility
                       </p>
@@ -827,25 +886,16 @@ export function ImportImage() {
                           Checks performed:
                         </p>
                         {applicableRules.map((rule) => {
-                          const isError = validationResult.errors.some((e) =>
-                            e.toLowerCase().includes(rule.label.toLowerCase().split(" ")[0].toLowerCase())
-                          );
-                          const isWarning = validationResult.warnings.some((e) =>
-                            e.toLowerCase().includes(rule.label.toLowerCase().split(" ")[0].toLowerCase())
-                          );
+                          const check = validationResult.checks.find((c) => c.id === rule.id);
+                          const StatusIcon = CHECK_ICONS[check?.status ?? "skip"];
                           return (
                             <div
                               key={rule.id}
                               className="flex items-center gap-2 text-xs py-1"
                             >
-                              {isError ? (
-                                <XCircle className="h-3.5 w-3.5 text-red-400 shrink-0" />
-                              ) : isWarning ? (
-                                <AlertTriangle className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                              ) : (
-                                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
-                              )}
+                              <StatusIcon className={cn("h-3.5 w-3.5 shrink-0", CHECK_COLORS[check?.status ?? "skip"])} />
                               <span className="text-slate-300">{rule.label}</span>
+                              {check && <span className="text-slate-500 truncate">{check.detail}</span>}
                               <Badge
                                 variant="outline"
                                 className={cn(
@@ -900,7 +950,7 @@ export function ImportImage() {
                         <Button
                           variant="ghost"
                           onClick={() => {
-                            setStep("configure");
+                            setStep(importMode === "qcrows" ? "select" : "configure");
                             setValidationResult(null);
                           }}
                           className="text-slate-400"
@@ -908,21 +958,16 @@ export function ImportImage() {
                           Back
                         </Button>
                         <div className="flex gap-2">
-                          {validationResult.warnings.length > 0 &&
-                            validationResult.valid && (
-                              <Button
-                                onClick={handleImport}
-                                className="bg-amber-600 hover:bg-amber-700 text-white"
-                              >
-                                Import with Warnings
-                              </Button>
-                            )}
-                          {validationResult.valid && (
+                          {validationResult.valid && importMode !== "qcrows" && (
                             <Button
                               onClick={handleImport}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                              className={
+                                validationResult.warnings.length > 0
+                                  ? "bg-amber-600 hover:bg-amber-700 text-white"
+                                  : "bg-emerald-600 hover:bg-emerald-700 text-white"
+                              }
                             >
-                              Import Image
+                              {validationResult.warnings.length > 0 ? "Import with Warnings" : "Import Image"}
                             </Button>
                           )}
                         </div>
@@ -943,17 +988,24 @@ export function ImportImage() {
                           Importing image...
                         </span>
                       </div>
-                      <Progress
-                        value={importProgress}
-                        className="h-2 bg-slate-800"
-                      />
                       <p className="text-xs text-slate-500 text-center">
-                        {importProgress < 50
-                          ? "Copying image to kata-containers directory..."
-                          : importProgress < 80
-                          ? "Validating image integrity..."
-                          : "Registering with runtime configuration..."}
+                        {importMode === "qcrows"
+                          ? "Installing kernel, rootfs and initrd into /usr/share/kata-containers and updating the runtime configuration"
+                          : "Installing the image into /usr/share/kata-containers and re-checking it"}
                       </p>
+                    </div>
+                  ) : importError ? (
+                    <div className="space-y-4 py-4">
+                      <div className="flex flex-col items-center justify-center">
+                        <XCircle className="h-12 w-12 text-red-400 mb-3" />
+                        <p className="text-lg font-semibold text-red-300">Import failed</p>
+                        <p className="text-sm text-slate-400 mt-1 text-center">{importError}</p>
+                      </div>
+                      <div className="flex justify-center">
+                        <Button variant="outline" onClick={handleReset} className="border-slate-700 text-slate-300">
+                          Start Over
+                        </Button>
+                      </div>
                     </div>
                   ) : importedResult ? (
                     <div className="space-y-4 py-4">
@@ -976,6 +1028,14 @@ export function ImportImage() {
                             ["Hypervisors", importedResult.hypervisorCompat.join(", ")],
                             ["Kernel", importedResult.kernelVersion || "N/A"],
                             ["Agent", importedResult.agentVersion || "N/A"],
+                            ["Checks", importedResult.validated ? "passed" : (importedResult.validationErrors ?? []).join("; ")],
+                            ...(qcrowsResult
+                              ? [
+                                  ["Configs updated", qcrowsResult.configsUpdated.join(", ") || "none (no listed hypervisor is configured)"],
+                                  ["Boot params", qcrowsResult.bootParamsAppended ? "appended to kernel_params" : "none"],
+                                  ...qcrowsResult.notes.map((n) => ["Note", n]),
+                                ]
+                              : []),
                           ].map(([label, value]) => (
                             <div
                               key={label}
@@ -998,29 +1058,9 @@ export function ImportImage() {
                         >
                           Import Another
                         </Button>
-                        {importMode === "qcrows" && qcrowsMetadata && (
+                        {qcrowsResult && qcrowsInspection && (
                           <Button
-                            onClick={() => {
-                              const syntheticQcr: QCrowsImage = {
-                                id: `qcr-pxe-${Date.now()}`,
-                                filename: selectedFile?.name || "image.qcrows",
-                                metadata: qcrowsMetadata,
-                                menu: qcrowsMenu || {
-                                  label: qcrowsMetadata.name,
-                                  category: "server" as const,
-                                  icon: "package",
-                                  priority: 50,
-                                  initSystem: "systemd",
-                                  packageCount: 0,
-                                  shell: "/bin/sh",
-                                  workloads: [],
-                                  environments: [],
-                                },
-                                hashVerified: true,
-                                importedAt: new Date().toISOString(),
-                              };
-                              openPXEDialog(syntheticQcr);
-                            }}
+                            onClick={() => openPXEDialog({ ...qcrowsInspection.image, filename: qcrowsResult.libraryPath })}
                             className="bg-violet-600 hover:bg-violet-700 text-white"
                           >
                             <Radio className="h-3.5 w-3.5 mr-2" />
@@ -1097,6 +1137,11 @@ export function ImportImage() {
                 <div className="flex items-center justify-center py-8">
                   <Loader2 className="h-5 w-5 text-slate-600 animate-spin" />
                 </div>
+              ) : loadError ? (
+                <div className="text-center py-8 text-slate-500">
+                  <AlertTriangle className="h-8 w-8 mx-auto mb-2 text-amber-400/60" />
+                  <p className="text-xs">{loadError}</p>
+                </div>
               ) : images.length === 0 ? (
                 <div className="text-center py-8 text-slate-500">
                   <Package className="h-8 w-8 mx-auto mb-2 opacity-30" />
@@ -1171,6 +1216,8 @@ export function ImportImage() {
                         variant="ghost"
                         size="sm"
                         className="h-6 w-6 p-0 text-slate-600 hover:text-red-400 shrink-0"
+                        title={`Delete ${img.path}`}
+                        onClick={() => removeFromHost(img.path, () => deleteImage(img.path))}
                       >
                         <Trash2 className="h-3 w-3" />
                       </Button>
@@ -1264,7 +1311,13 @@ export function ImportImage() {
                           </span>
                         </div>
                       </div>
-                      <Button variant="ghost" size="sm" className="h-6 w-6 p-0 text-slate-600 hover:text-red-400 shrink-0">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 p-0 text-slate-600 hover:text-red-400 shrink-0"
+                        title="Remove the archive from the library (installed kernel and rootfs stay)"
+                        onClick={() => removeFromHost(qcr.filename, () => deleteQCrowsArchive(qcr.filename))}
+                      >
                         <Trash2 className="h-3 w-3" />
                       </Button>
                       <Button
@@ -1384,9 +1437,7 @@ export function ImportImage() {
                     <span className={pxeStatus.tftpDirExists ? "text-emerald-400" : "text-amber-400"}>
                       TFTP dir: {pxeStatus.tftpDirExists ? "exists" : "missing"}
                     </span>
-                    <span className={pxeStatus.tftpDirWritable ? "text-emerald-400" : "text-red-400"}>
-                      writable: {pxeStatus.tftpDirWritable ? "yes" : "no"}
-                    </span>
+                    <span className="text-slate-400">entries: {pxeStatus.existingEntries.length}</span>
                   </div>
                 </div>
               )}
@@ -1394,6 +1445,10 @@ export function ImportImage() {
               {/* Network settings */}
               <div className="space-y-3">
                 <p className="text-xs text-slate-500 font-medium">Network Configuration</p>
+                <p className="text-[10px] text-slate-600">
+                  DHCP is optional: fill in range start, end and netmask to have this host serve DHCP
+                  (writes /etc/dnsmasq.d/kata-pxe.conf). Leave them empty when another DHCP server points clients here.
+                </p>
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <Label className="text-[11px] text-slate-400">TFTP Directory</Label>
@@ -1405,12 +1460,12 @@ export function ImportImage() {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <Label className="text-[11px] text-slate-400">PXE Server IP</Label>
+                    <Label className="text-[11px] text-slate-400">TFTP Server IP (optional)</Label>
                     <Input
                       value={pxeConfig.serverIP}
                       onChange={(e) => setPxeConfig((p) => ({ ...p, serverIP: e.target.value }))}
                       className="bg-[#0a0f1a] border-slate-700/50 text-slate-200 h-8 text-xs"
-                      placeholder="192.168.1.1"
+                      placeholder="this host"
                     />
                   </div>
                   <div className="space-y-1.5">
@@ -1443,6 +1498,15 @@ export function ImportImage() {
                       value={pxeConfig.rangeEnd}
                       onChange={(e) => setPxeConfig((p) => ({ ...p, rangeEnd: e.target.value }))}
                       className="bg-[#0a0f1a] border-slate-700/50 text-slate-200 h-8 text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label className="text-[11px] text-slate-400">DHCP Netmask</Label>
+                    <Input
+                      value={pxeConfig.subnetMask}
+                      onChange={(e) => setPxeConfig((p) => ({ ...p, subnetMask: e.target.value }))}
+                      className="bg-[#0a0f1a] border-slate-700/50 text-slate-200 h-8 text-xs"
+                      placeholder="255.255.255.0"
                     />
                   </div>
                 </div>
@@ -1480,7 +1544,8 @@ export function ImportImage() {
                     placeholder="e.g. quiet nomodeset systemd.unit=kata.target"
                   />
                   <p className="text-[10px] text-slate-600">
-                    Appended to the default kernel command line: root=/dev/nfs nfsroot=... ip=dhcp console=ttyS0
+                    Appended to: rdinit=/sbin/init ip=dhcp console=ttyS0,115200 plus the image&apos;s boot-params.conf.
+                    The rootfs is served as an initramfs and runs from RAM.
                   </p>
                 </div>
               </div>

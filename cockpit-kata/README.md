@@ -1,93 +1,58 @@
-# Cockpit Kata Containers Module — Build & Install
+# cockpit-kata: Cockpit package build
 
-## Quick Start
+This folder builds the Cockpit package from the application code in `../src`. It holds only the entry point, styles, build and test configuration.
+
+## Commands
 
 ```bash
-# Install dependencies
-npm install
-
-# Build for production
-npm run build
-
-# Install for local Cockpit development (symlinks to ~/.local/share/cockpit/kata)
-npm run devel-install
-
-# Watch for changes during development
-npm run watch
+npm ci                  # install build dependencies from package-lock.json
+npm run lint            # typecheck: tsc --noEmit
+npm test                # compile tests to .test-build/ and run them with node --test
+npm run build           # production bundle in dist/
+npm run watch           # rebuild on change
+npm run devel-install   # ~/.local/share/cockpit/kata → dist/ (per-user Cockpit package)
+npm run devel-uninstall
 ```
 
-## Production Install
+## System install
 
 ```bash
-# Build
 npm run build
-
-# Copy the dist/ directory to the system Cockpit package directory
-sudo cp -r dist/ /usr/share/cockpit/kata/
-
-# Verify Cockpit sees the package
+sudo mkdir -p /usr/share/cockpit/kata
+sudo cp -r dist/. /usr/share/cockpit/kata/
 cockpit-bridge --packages | grep kata
 ```
 
-## Architecture
+## Layout
 
 ```
 cockpit-kata/
-├── manifest.json          # Cockpit package manifest (menu placement, CSP, version requirements)
-├── webpack.config.js      # Build config — bundles React app into single JS file
-├── package.json           # npm build scripts and dependencies
-├── tsconfig.json          # TypeScript config
-├── cockpit.d.ts           # Type declarations for cockpit.js APIs
+├── manifest.json        # Cockpit manifest: menu entry, CSP, minimum Cockpit version
+├── webpack.config.js    # bundles src/index.tsx and ../src into dist/
+├── package.json         # scripts and dependencies
+├── tsconfig.json        # typecheck of src/ and ../src
+├── tsconfig.test.json   # CommonJS build of ../src/lib and test/ for node --test
+├── cockpit.d.ts         # types for the cockpit.js APIs the module uses
 ├── src/
-│   ├── index.tsx           # Entry point — mounts KataModule into DOM
-│   ├── KataModule.tsx      # Main component (copied from Next.js prototype)
-│   ├── backend/
-│   │   ├── adapter.ts      # Backend adapter — selects cockpit vs mock mode
-│   │   ├── cockpit-api.ts  # Real cockpit.spawn() / cockpit.http() / cockpit.file() calls
-│   │   └── mock-api.ts     # Mock fallback for standalone development
-│   ├── components/         # UI components (same as Next.js prototype)
-│   └── types.ts            # Shared TypeScript interfaces
-└── dist/                   # Build output — files Cockpit actually serves
-    ├── index.js            # Bundled React app
-    ├── index.js.map        # Source map for debugging
-    └── manifest.json       # Copied from root
+│   ├── index.html       # the page Cockpit opens; loads ../base1/cockpit.js, index.css, index.js
+│   ├── index.tsx        # mounts KataModule from ../src/components/kata
+│   └── globals.css      # Tailwind base
+├── test/
+│   ├── parsers.test.ts  # QCrows TOML, kernel config, boot params, Prometheus parsing
+│   └── backend.test.ts  # cockpit-api.ts against real commands and a real QCrows archive
+└── dist/                # build output (index.html, index.js, index.css, manifest.json)
 ```
 
-## Backend Adapter Pattern
+## Backend
 
-The module uses a two-mode backend:
+`../src/lib/backend/adapter.ts` is the only module the views import for host access. Each call goes to `cockpit-api.ts`, which uses `window.cockpit` (defined by `cockpit.js`, which Cockpit serves). Without `window.cockpit` every call rejects with `BackendUnavailableError` and the views say that the module runs inside Cockpit. There is no mock data.
 
-1. **Cockpit mode** (production): `cockpit.spawn()` calls `kata-runtime` / `kata-ctl` / `crictl`,
-   `cockpit.http()` talks to `kata-monitor` on `127.0.0.1:8090`,
-   `cockpit.file()` watches/edits `configuration.toml`
+`test/backend.test.ts` provides `window.cockpit` with `spawn`, `file`, `channel` and `http` implemented on `child_process` and `fs`. Host paths the backend uses (`/usr/share/kata-containers`, `/etc/kata-containers`, `/var/lib/kata-containers`, `/var/tmp/cockpit-kata.*`, `/srv/tftp`, ...) are redirected into a temporary directory, so the tests run real `tar`, `install`, `qcrows-verify` and `qcrows-export` without touching the system. A kernel image is needed for the QCrows fixture: `QCROWS_TEST_KERNEL=/path/to/vmlinuz`, or the first `/boot/vmlinuz-*`.
 
-2. **Mock mode** (standalone dev): Same TypeScript interfaces, but backed by
-   simulated data and delays. This is what the Next.js prototype uses.
+## Content Security Policy
 
-The adapter in `src/backend/adapter.ts` auto-detects whether `cockpit` is available
-in the global scope and selects the appropriate implementation.
+`manifest.json` allows `connect-src 'self' ws: wss:` (Cockpit's channel), inline styles, and `data:` images. kata-monitor is reached through `cockpit.http()` on the bridge, so it needs no CSP entry.
 
-## CSP Requirements
+## Relation to Cockpit Machines
 
-The `manifest.json` includes a `content-security-policy` that allows:
-
-- `connect-src 'self' http://127.0.0.1:8090 ws:` — for kata-monitor HTTP and WebSocket
-- `style-src 'self' 'unsafe-inline'` — for CSS-in-JS (React inline styles)
-- `img-src 'self' data:` — for inline SVG icons and data URIs
-
-If kata-monitor binds to a different address, update the CSP in manifest.json.
-
-## Integration with Cockpit Machines Module
-
-The Kata module follows the same UX patterns as Cockpit's machines module:
-- List view → detail view navigation
-- Action dropdown menus (start/stop/restart/console)
-- Breadcrumb-based navigation back to list
-- Card-based summary stats at the top of list views
-
-Key divergences from the machines module:
-- Kata sandboxes are ephemeral (per-pod lifecycle), not persistent VMs
-- Creation happens via Kubernetes RuntimeClass, not an in-module wizard
-- Import is for rootfs/initrd images, not disk images
-- Config is TOML, not libvirt XML
-- Console is vsock-based text only, not VNC
+Same patterns: list view to detail view, per-row action menus, summary cards. Differences: Kata sandboxes follow pod lifecycles (created by the kubelet, so the menu offers Stop, Remove and Details), images are rootfs/initrd/QCrows rather than disk images, configuration is TOML, and the console is Kata's `kata-runtime exec` debug console rather than VNC.

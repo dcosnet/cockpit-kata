@@ -11,8 +11,26 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 log()   { echo -e "${GREEN}[qcrows-verify]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[qcrows-verify]${NC} WARN: $*"; }
-fail()  { echo -e "${RED}[qcrows-verify]${NC} FAIL: $*"; }
+warn()  { echo -e "${YELLOW}[qcrows-verify]${NC} $*"; }
+fail()  { echo -e "${RED}[qcrows-verify]${NC} $*"; }
+
+# Kernel magic on bytes (spec §2.3): ELF = \x7fELF in the first 4
+# bytes (vmlinux); bzImage = "HdrS" at offset 0x202 (vmlinuz).  No
+# file(1) subprocess — identical verdicts to the SysDeck bridge's
+# in-memory check, and spec-faithful on minimal kernels that file(1)
+# classifies as mere boot sectors.
+kernel_magic_kind() {
+  local f="$1" sig4 sig514
+  sig4="$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')"
+  if [[ "$sig4" == "7f454c46" ]]; then
+    echo "elf"; return 0
+  fi
+  sig514="$(dd if="$f" bs=1 skip=514 count=4 2>/dev/null | od -An -tc | tr -d ' \n')"
+  if [[ "$sig514" == "HdrS" ]]; then
+    echo "bzimage"; return 0
+  fi
+  return 1
+}
 
 FILE="${1:-}"
 [[ -z "$FILE" ]] && { echo "Usage: qcrows-verify <file.qcrows>"; exit 1; }
@@ -85,9 +103,10 @@ if [[ -z "$kernel_file" ]]; then
   fail "FAIL: kernel missing (required in QCrows v0.2+)"
   ((FAIL++)) || true
 else
-  # Kernel format validation
-  if file "$kernel_file" 2>/dev/null | grep -qE '(ELF|Linux.*boot)'; then
-    log "PASS: kernel binary format valid"
+  # Kernel format validation — byte magic (see kernel_magic_kind)
+  kfmt="$(kernel_magic_kind "$kernel_file" || true)"
+  if [[ -n "$kfmt" ]]; then
+    log "PASS: kernel binary format valid (${kfmt})"
     ((PASS++)) || true
   else
     fail "FAIL: kernel binary format invalid (expected ELF or bzImage)"
@@ -171,9 +190,27 @@ fi
 # ─── 8. metadata.toml format check ─────────────────────────────────────────
 if [[ -f "${TMPDIR}/metadata.toml" ]]; then
   if grep -q "format_version" "${TMPDIR}/metadata.toml"; then
-    meta_ver=$(grep "format_version" "${TMPDIR}/metadata.toml" | head -1 | grep -oP '"[\d.]+"' | tr -d '"')
-    log "PASS: metadata format_version = ${meta_ver}"
-    ((PASS++)) || true
+    meta_ver=$(grep "format_version" "${TMPDIR}/metadata.toml" | head -1 | grep -oE '"[0-9.]+"' | tr -d '"')
+    # Version gate (spec §7): reject versions newer than this consumer
+    # knows (0.2.x), warn on legacy (<0.2.0).  Same rule as the SysDeck
+    # bridge — uniform across every verifier.
+    if [[ "$meta_ver" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+      v_major=${BASH_REMATCH[1]} v_minor=${BASH_REMATCH[2]}
+      if (( v_major > 0 || v_minor > 2 )); then
+        fail "FAIL: unsupported format_version ${meta_ver} (this verifier knows 0.2.x)"
+        ((FAIL++)) || true
+      else
+        log "PASS: metadata format_version = ${meta_ver}"
+        ((PASS++)) || true
+        if (( v_minor < 2 )); then
+          warn "WARN: legacy format_version ${meta_ver} (kernel required since 0.2.0)"
+          ((WARN_COUNT++)) || true
+        fi
+      fi
+    else
+      fail "FAIL: unparseable format_version '${meta_ver}' (expected X.Y.Z)"
+      ((FAIL++)) || true
+    fi
   else
     fail "FAIL: metadata.toml missing format_version"
     ((FAIL++)) || true

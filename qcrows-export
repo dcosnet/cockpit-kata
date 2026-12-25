@@ -5,7 +5,7 @@
 # Converts a .qcrows archive into:
 #   - qcow2: QEMU disk image with rootfs installed, ready for VM boot
 #   - iso:   Bootable ISO for live USB media (hybrid MBR/EFI)
-#   - pxe:   PXE/TFTP directory for network boot via dnsmasq
+#   - pxe:   PXE/TFTP directory: kernel + rootfs initramfs + pxelinux entry
 #
 # Usage:
 #   qcrows-export --format qcow2 image.qcrows -o disk.qcow2
@@ -16,7 +16,7 @@
 #   qcow2: qemu-img, parted, mkfs.ext4, mount, tar
 #   iso:   xorriso (or genisoimage), syslinux/mtools (for MBR boot),
 #          grub-mkrescue (for EFI boot)
-#   pxe:   dnsmasq (for DHCP+TFTP), squashfs-tools (for rootfs packing)
+#   pxe:   cpio, gzip, tar (rootfs initramfs); dnsmasq only with --dhcp-range
 # ============================================================================
 set -euo pipefail
 
@@ -49,6 +49,10 @@ VERBOSE=false
 PXE_SERVER_IP=""
 PXE_DEFAULT=true
 PXE_APPEND_CMDLINE=""
+PXE_LABEL=""
+PXE_DHCP_RANGE=""
+PXE_GATEWAY=""
+PXE_DNS=""
 
 # ─── Temp directory ────────────────────────────────────────────────────────
 TMPDIR=""
@@ -100,8 +104,8 @@ build_cmdline() {
   local params_file="$2"
   if [[ -n "$params_file" && -f "$params_file" ]]; then
     local extra
-    extra=$(tr '\n' ' ' < "$params_file" | sed 's/  */ /g; s/^ *//; s/ *$//')
-    echo "${base} ${extra}"
+    extra=$(sed 's/#.*//' "$params_file" | tr '\n\t' '  ' | sed 's/  */ /g; s/^ *//; s/ *$//')
+    echo "${base}${extra:+ ${extra}}"
   else
     echo "$base"
   fi
@@ -131,9 +135,17 @@ ISO OPTIONS:
   --efi               Create EFI-bootable ISO (requires grub-mkrescue)
 
 PXE OPTIONS:
-  --server-ip IP      PXE/DHCP server IP (required for pxe format)
-  --no-default        Do not set as default PXE entry
+  The rootfs is served as a gzip cpio initramfs (rdinit=/sbin/init); each
+  image gets pxelinux.cfg/kata-NAME.cfg, included from pxelinux.cfg/default
+  when that file is absent or was written by this tool.
+  --pxe-label TEXT    Menu label (default: "Kata NAME")
+  --no-default        Do not make this the default menu entry
   --append-cmdline S  Extra kernel command-line parameters
+  --dhcp-range S,E,M  Also write /etc/dnsmasq.d/kata-pxe.conf (DHCP + TFTP);
+                      without it no DHCP configuration is touched
+  --gateway IP        Router handed out by that DHCP range
+  --dns IP            DNS server handed out by that DHCP range
+  --server-ip IP      TFTP server address given to clients (dhcp-boot)
 
 GENERAL OPTIONS:
   -v, --verbose       Verbose output
@@ -143,7 +155,7 @@ GENERAL OPTIONS:
 PREREQUISITES:
   qcow2:  qemu-img, parted, mkfs.ext4, mount, tar
   iso:    xorriso or genisoimage, isolinux (for MBR), grub-mkrescue (for EFI)
-  pxe:    dnsmasq, squashfs-tools (mksquashfs)
+  pxe:    cpio, gzip, tar; syslinux pxelinux.0 in the TFTP root; dnsmasq for DHCP
 
 EXAMPLES:
   # Export to qcow2 (sized from rootfs)
@@ -159,7 +171,11 @@ EXAMPLES:
   dd if=alpine-live.iso of=/dev/sdX bs=4M status=progress && sync
 
   # Export to PXE/TFTP directory
-  qcrows-export --format pxe --server-ip 192.168.1.1 alpine-kata.qcrows -o /srv/tftp
+  qcrows-export --format pxe alpine-kata.qcrows -o /srv/tftp
+
+  # ...and serve DHCP for a lab network from this host
+  qcrows-export --format pxe --dhcp-range 192.0.2.100,192.0.2.200,255.255.255.0 \
+    --gateway 192.0.2.1 alpine-kata.qcrows -o /srv/tftp
 EOF
 }
 
@@ -179,6 +195,10 @@ parse_args() {
       --server-ip)     PXE_SERVER_IP="$2"; shift 2 ;;
       --no-default)    PXE_DEFAULT=false; shift ;;
       --append-cmdline) PXE_APPEND_CMDLINE="$2"; shift 2 ;;
+      --pxe-label)     PXE_LABEL="$2"; shift 2 ;;
+      --dhcp-range)    PXE_DHCP_RANGE="$2"; shift 2 ;;
+      --gateway)       PXE_GATEWAY="$2"; shift 2 ;;
+      --dns)           PXE_DNS="$2"; shift 2 ;;
       --help|-h)       usage; exit 0 ;;
       --version)       echo "qcrows-export v${VERSION}"; exit 0 ;;
       -*)              die "Unknown option: $1 (use --help)" ;;
@@ -198,7 +218,19 @@ parse_args() {
     *)              die "Unsupported format: ${FORMAT} (use qcow2, iso, or pxe)" ;;
   esac
 
-  [[ "$FORMAT" == "pxe" && -z "$PXE_SERVER_IP" ]] && die "PXE format requires --server-ip"
+  local ipv4='^([0-9]{1,3}\.){3}[0-9]{1,3}$' addr
+  for addr in "$PXE_SERVER_IP" "$PXE_GATEWAY" "$PXE_DNS"; do
+    [[ -z "$addr" || "$addr" =~ $ipv4 ]] || die "Not an IPv4 address: ${addr}"
+  done
+  if [[ -n "$PXE_DHCP_RANGE" ]]; then
+    local -a range_parts
+    IFS=',' read -r -a range_parts <<< "$PXE_DHCP_RANGE"
+    [[ ${#range_parts[@]} -eq 3 ]] || die "--dhcp-range takes START,END,NETMASK"
+    for addr in "${range_parts[@]}"; do
+      [[ "$addr" =~ $ipv4 ]] || die "Not an IPv4 address in --dhcp-range: ${addr}"
+    done
+  fi
+  [[ "$PXE_LABEL$PXE_APPEND_CMDLINE" != *$'\n'* ]] || die "Label and command line must be one line"
 }
 
 # ─── Prerequisite Checks ───────────────────────────────────────────────────
@@ -294,13 +326,13 @@ extract_qcrows() {
   # Read kernel version from metadata
   KERNEL_VERSION=$(awk '/\[ kernel \]/{found=1} found && /^version/{print; exit}' "$dest/metadata.toml" | sed 's/.*= *//' | tr -d '"' || echo "unknown")
   if [[ -z "$KERNEL_VERSION" || "$KERNEL_VERSION" == "unknown" ]]; then
-    KERNEL_VERSION=$(strings "$KERNEL_FILE" 2>/dev/null | grep -oP '^\d+\.\d+\.\d+' | head -1 || echo "unknown")
+    KERNEL_VERSION=$(strings "$KERNEL_FILE" 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || echo "unknown")
   fi
   log "Kernel version: ${KERNEL_VERSION}"
 
   # Verify hashes
   log "Verifying archive integrity..."
-  (cd "$dest" && sha256sum --quiet -c hashes.sha256 2>/dev/null) || warn "SHA-256 verification reported mismatches — proceed with caution"
+  (cd "$dest" && sha256sum --quiet -c hashes.sha256) || die "SHA-256 verification failed: the archive is damaged or was modified"
 }
 
 # ─── Compute disk size from rootfs ─────────────────────────────────────────
@@ -743,123 +775,111 @@ export_pxe() {
   local tftp_root="$2"
 
   log "Exporting QCrows image to PXE/TFTP directory"
+  local tool
+  for tool in cpio gzip tar; do
+    command -v "$tool" &>/dev/null || die "Missing prerequisite for PXE export: ${tool}"
+  done
 
-  # Prerequisite checks
-  local -a missing=()
-  command -v mksquashfs &>/dev/null || missing+=(mksquashfs)
-  command -v dnsmasq &>/dev/null   || missing+=(dnsmasq)
-  [[ ${#missing[@]} -gt 0 ]] && warn "Missing tools: ${missing[*]} — PXE boot may not function until installed"
-
-  # Extract archive to temp directory
   TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/qcrows-export-pxe.XXXXXX")
   extract_qcrows "$archive" "$TMPDIR"
 
-  # Derive image slug from metadata
+  # Image slug: [image] name, reduced to a safe file name
   local image_name
-  image_name=$(awk '/^name/{print $3}' "${TMPDIR}/metadata.toml" | tr -d '"' | tr ' ' '-' || echo "kata-image")
-  [[ -z "$image_name" ]] && image_name="kata-image"
+  image_name=$(awk '/^\[ *image *\]/{f=1;next} /^\[/{f=0} f && /^name *=/{sub(/^name *= */,""); gsub(/"/,""); print; exit}' "${TMPDIR}/metadata.toml")
+  image_name=$(printf '%s' "$image_name" | tr -c 'A-Za-z0-9._-' '-' | sed 's/^[.-]*//; s/-*$//')
+  [[ -n "$image_name" ]] || image_name="kata-image"
 
-  local pxe_dir="${tftp_root}/kata/${image_name}"
+  local pxe_rel="kata/${image_name}"
+  local pxe_dir="${tftp_root}/${pxe_rel}"
   local pxe_cfg_dir="${tftp_root}/pxelinux.cfg"
-
-  log "Creating PXE directory structure: ${pxe_dir}"
   mkdir -p "$pxe_dir" "$pxe_cfg_dir"
 
-  # Copy kernel to TFTP
   log "Copying kernel to ${pxe_dir}/vmlinuz"
-  cp "$KERNEL_FILE" "${pxe_dir}/vmlinuz"
+  install -m 0644 "$KERNEL_FILE" "${pxe_dir}/vmlinuz"
 
-  # Copy initrd if present
-  local initrd_dest=""
-  if [[ -n "$INITRD_FILE" ]]; then
-    log "Copying initrd to ${pxe_dir}/initrd.img"
-    cp "$INITRD_FILE" "${pxe_dir}/initrd.img"
-    initrd_dest="kata/${image_name}/initrd.img"
-  fi
+  # The root filesystem is served as an initramfs: the kernel unpacks it
+  # into RAM and runs /sbin/init, so no network filesystem is involved.
+  local unpack="${TMPDIR}/rootfs-unpack"
+  mkdir -p "$unpack"
+  tar -xf "$ROOTFS_FILE" -C "$unpack" --no-same-owner || die "Could not unpack $(basename "$ROOTFS_FILE")"
+  [[ -e "${unpack}/sbin/init" || -L "${unpack}/sbin/init" ]] || die "rootfs has no /sbin/init: it cannot boot as an initramfs"
+  log "Packing rootfs as initramfs: ${pxe_dir}/rootfs.cpio.gz"
+  (cd "$unpack" && find . -print0 | cpio --null -o -H newc --quiet) | gzip -9 > "${pxe_dir}/rootfs.cpio.gz" \
+    || die "Packing the rootfs initramfs failed"
 
-  # Pack rootfs as squashfs for efficient network boot
-  local rootfs_dest="${pxe_dir}/rootfs.squashfs"
-  if command -v mksquashfs &>/dev/null; then
-    log "Packing rootfs as squashfs to ${rootfs_dest}"
-    local rootfs_unpack_dir
-    rootfs_unpack_dir=$(mktemp -d "${TMPDIR}/rootfs-unpack.XXXXXX")
-    tar xf "$ROOTFS_FILE" -C "$rootfs_unpack_dir" 2>/dev/null || {
-      warn "Rootfs extraction failed — copying raw archive instead"
-      cp "$ROOTFS_FILE" "${pxe_dir}/rootfs.tar.gz"
-      rootfs_dest="${pxe_dir}/rootfs.tar.gz"
-    }
-    if [[ -d "$rootfs_unpack_dir" && ! -f "${pxe_dir}/rootfs.tar.gz" ]]; then
-      mksquashfs "$rootfs_unpack_dir" "$rootfs_dest" -noappend -comp zstd -Xcompression-level 3 2>/dev/null \
-        || mksquashfs "$rootfs_unpack_dir" "$rootfs_dest" -noappend -comp gzip 2>/dev/null \
-        || { warn "Squashfs creation failed — using raw rootfs"; cp "$ROOTFS_FILE" "${pxe_dir}/rootfs.tar.gz"; rootfs_dest="${pxe_dir}/rootfs.tar.gz"; }
-      rm -rf "$rootfs_unpack_dir"
-    fi
-  else
-    warn "mksquashfs not available — copying raw rootfs archive"
-    cp "$ROOTFS_FILE" "${pxe_dir}/rootfs.tar.gz"
-    rootfs_dest="${pxe_dir}/rootfs.tar.gz"
-  fi
-
-  # Build kernel command line
-  local base_cmdline="root=/dev/nfs nfsroot=${PXE_SERVER_IP}:${pxe_dir} ip=dhcp console=ttyS0,115200"
   local cmdline
-  cmdline=$(build_cmdline "$base_cmdline" "$BOOT_PARAMS_FILE")
+  cmdline=$(build_cmdline "rdinit=/sbin/init ip=dhcp console=ttyS0,115200" "$BOOT_PARAMS_FILE")
+  # boot-params.conf may name a disk root; the initramfs is the root here.
+  local -a words kept=()
+  read -r -a words <<< "$cmdline"
+  local word
+  for word in "${words[@]}"; do
+    [[ "$word" =~ ^(root|rootfstype|rootflags)= ]] || kept+=("$word")
+  done
+  cmdline="${kept[*]}"
   [[ -n "$PXE_APPEND_CMDLINE" ]] && cmdline="${cmdline} ${PXE_APPEND_CMDLINE}"
 
-  # Generate pxelinux configuration
-  local pxe_config_file="${pxe_cfg_dir}/${image_name}"
-  log "Writing PXE configuration to ${pxe_config_file}"
-
+  # Per-image entry, pulled into pxelinux.cfg/default with INCLUDE
+  local entry_file="${pxe_cfg_dir}/kata-${image_name}.cfg"
   {
-    [[ "$PXE_DEFAULT" == "true" ]] && echo "DEFAULT ${image_name}"
     echo "LABEL ${image_name}"
-    echo "    MENU LABEL Kata ${image_name}"
-    echo "    KERNEL kata/${image_name}/vmlinuz"
-    [[ -n "$initrd_dest" ]] && echo "    INITRD ${initrd_dest}"
+    echo "    MENU LABEL ${PXE_LABEL:-Kata ${image_name}}"
+    echo "    KERNEL ${pxe_rel}/vmlinuz"
+    echo "    INITRD ${pxe_rel}/rootfs.cpio.gz"
     echo "    APPEND ${cmdline}"
-  } > "$pxe_config_file"
+  } > "$entry_file"
+  log "Wrote PXE entry ${entry_file}"
 
-  # Update dnsmasq configuration
-  local dnsmasq_conf="/etc/dnsmasq.d/kata-pxe.conf"
-  if [[ -d "/etc/dnsmasq.d" ]]; then
-    log "Updating dnsmasq configuration at ${dnsmasq_conf}"
-    if [[ ! -f "$dnsmasq_conf" ]] || ! grep -q "pxe-service" "$dnsmasq_conf" 2>/dev/null; then
-      {
-        echo ""
-        echo "# Kata Containers PXE — managed by qcrows-export"
-        echo "dhcp-range=192.168.1.100,192.168.1.200,255.255.255.0,12h"
-        echo "dhcp-boot=pxelinux.0"
-        echo "pxe-service=x86PC,\"Kata QCrows Boot\",pxelinux"
-        echo "enable-tftp"
-        echo "tftp-root=${tftp_root}"
-        echo ""
-      } >> "$dnsmasq_conf"
-    fi
-    log "dnsmasq config updated — restart dnsmasq to activate"
-  else
-    warn "/etc/dnsmasq.d not found — configure dnsmasq manually for DHCP+TFTP"
+  local default_cfg="${pxe_cfg_dir}/default"
+  local marker="# managed by qcrows-export"
+  local default_state="not changed (add: INCLUDE pxelinux.cfg/kata-${image_name}.cfg)"
+  if [[ ! -f "$default_cfg" ]] || head -n1 "$default_cfg" | grep -qx "$marker"; then
+    local -a includes=()
+    [[ -f "$default_cfg" ]] && mapfile -t includes < <(grep '^INCLUDE ' "$default_cfg" | grep -vx "INCLUDE pxelinux.cfg/kata-${image_name}.cfg")
+    includes+=("INCLUDE pxelinux.cfg/kata-${image_name}.cfg")
+    local current_default=""
+    [[ -f "$default_cfg" ]] && current_default=$(awk '/^DEFAULT /{print $2; exit}' "$default_cfg")
+    [[ "$PXE_DEFAULT" == "true" ]] && current_default="$image_name"
+    {
+      echo "$marker"
+      echo "PROMPT 1"
+      echo "TIMEOUT 50"
+      [[ -n "$current_default" ]] && echo "DEFAULT ${current_default}"
+      printf '%s\n' "${includes[@]}"
+    } > "$default_cfg"
+    default_state="updated"
   fi
 
-  # ── Summary ──────────────────────────────────────────────────────────
+  # DHCP is opt-in: only with --dhcp-range is a dnsmasq file written.
+  local dnsmasq_conf="/etc/dnsmasq.d/kata-pxe.conf"
+  local dhcp_state="not configured (pass --dhcp-range to write ${dnsmasq_conf})"
+  if [[ -n "$PXE_DHCP_RANGE" ]]; then
+    [[ -d /etc/dnsmasq.d ]] || die "/etc/dnsmasq.d does not exist: is dnsmasq installed?"
+    {
+      echo "# Kata Containers PXE: managed by qcrows-export"
+      echo "dhcp-range=${PXE_DHCP_RANGE},12h"
+      [[ -n "$PXE_GATEWAY" ]] && echo "dhcp-option=option:router,${PXE_GATEWAY}"
+      [[ -n "$PXE_DNS" ]] && echo "dhcp-option=option:dns-server,${PXE_DNS}"
+      echo "dhcp-boot=pxelinux.0${PXE_SERVER_IP:+,,${PXE_SERVER_IP}}"
+      echo "enable-tftp"
+      echo "tftp-root=${tftp_root}"
+    } > "$dnsmasq_conf"
+    dhcp_state="written to ${dnsmasq_conf} (restart dnsmasq to apply)"
+  fi
+
   echo ""
-  echo -e "${GREEN}╔══════════════════════════════════════════════╗${NC}"
-  echo -e "${GREEN}║   QCrows → PXE export complete              ║${NC}"
-  echo -e "${GREEN}╚══════════════════════════════════════════════╝${NC}"
+  echo -e "${GREEN}QCrows → PXE export complete${NC}"
   echo ""
   echo -e "  TFTP Root:     ${CYAN}${tftp_root}${NC}"
   echo -e "  Image Dir:     ${CYAN}${pxe_dir}${NC}"
   echo -e "  Kernel:        ${CYAN}${pxe_dir}/vmlinuz${NC}"
-  [[ -n "$initrd_dest" ]] && echo -e "  Initrd:        ${CYAN}${pxe_dir}/initrd.img${NC}"
-  echo -e "  Rootfs:        ${CYAN}${rootfs_dest}${NC}"
-  echo -e "  PXE Config:    ${CYAN}${pxe_config_file}${NC}"
-  echo -e "  Server IP:     ${CYAN}${PXE_SERVER_IP}${NC}"
-  echo -e "  Default Entry: ${CYAN}$([ "$PXE_DEFAULT" == "true" ] && echo "yes" || echo "no")${NC}"
+  echo -e "  Initrd:        ${CYAN}${pxe_dir}/rootfs.cpio.gz${NC}"
+  echo -e "  PXE Config:    ${CYAN}${entry_file}${NC}"
+  echo -e "  Menu Default:  ${CYAN}${default_state}${NC}"
+  echo -e "  DHCP:          ${CYAN}${dhcp_state}${NC}"
+  echo -e "  Size:          ${CYAN}$(du -sh "$pxe_dir" | cut -f1)${NC}"
   echo ""
-  echo -e "  Next steps:"
-  echo -e "  ${CYAN}1. Ensure pxelinux.0 exists in ${tftp_root}/${NC}"
-  echo -e "  ${CYAN}2. Restart dnsmasq: systemctl restart dnsmasq${NC}"
-  echo -e "  ${CYAN}3. Boot target machines via PXE network boot${NC}"
-  echo ""
+  [[ -f "${tftp_root}/pxelinux.0" ]] || warn "${tftp_root}/pxelinux.0 is missing: copy it from syslinux before booting clients"
 }
 
 # ─── Entry Point ────────────────────────────────────────────────────────────

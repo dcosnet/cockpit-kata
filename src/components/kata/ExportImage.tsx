@@ -20,18 +20,16 @@ import {
   XCircle,
   ChevronRight,
   Package,
-  AlertTriangle,
 } from "lucide-react";
 import {
-  fetchQCrowsImages,
   EXPORT_DEFAULTS,
   EXPORT_FORMAT_OPTIONS,
   type QCrowsImage,
   type ExportConfig,
   type ExportResult,
   type ExportFormat,
-} from "@/lib/kata-mock";
-import { exportQCrowsImage } from "@/lib/backend/adapter";
+} from "@/lib/kata-types";
+import { errorText, exportQCrowsImage, fetchQCrowsImages } from "@/lib/backend/adapter";
 
 const FORMAT_ICONS: Record<ExportFormat, React.ElementType> = {
   qcow2: HardDrive,
@@ -46,15 +44,15 @@ const FORMAT_COLORS: Record<ExportFormat, string> = {
 };
 
 const DEFAULT_OUTPUT_PATHS: Record<ExportFormat, (slug: string) => string> = {
-  qcow2: (slug) => `${slug}.qcow2`,
-  iso: (slug) => `${slug}.iso`,
+  qcow2: (slug) => `/var/tmp/${slug}.qcow2`,
+  iso: (slug) => `/var/tmp/${slug}.iso`,
   pxe: () => "/srv/tftp",
 };
 
 const USAGE_HINTS: Record<ExportFormat, (outputPath: string) => string> = {
   qcow2: (p) => `qemu-system-x86_64 -m 1G -smp 2 -drive file=${p},format=qcow2 -enable-kvm`,
   iso: (p) => `dd if=${p} of=/dev/sdX bs=4M status=progress && sync`,
-  pxe: () => `systemctl restart dnsmasq`,
+  pxe: (p) => `ls ${p}/pxelinux.0  # syslinux boot loader must be in the TFTP root`,
 };
 
 export function ExportImage() {
@@ -85,7 +83,7 @@ export function ExportImage() {
     try {
       const res = await exportQCrowsImage(selectedImage, config);
       setResult(res);
-    } catch {
+    } catch (err: unknown) {
       setResult({
         success: false,
         format: config.format,
@@ -93,7 +91,7 @@ export function ExportImage() {
         sizeMB: 0,
         duration: 0,
         messages: [],
-        errors: ["Export failed unexpectedly"],
+        errors: [errorText(err)],
       });
     } finally {
       setExporting(false);
@@ -342,12 +340,13 @@ export function ExportImage() {
                 {config.format === "pxe" && (
                   <>
                     <div className="grid grid-cols-4 items-center gap-4">
-                      <Label className="text-xs text-slate-400 text-right">Server IP</Label>
+                      <Label className="text-xs text-slate-400 text-right">TFTP server IP</Label>
                       <div className="col-span-3">
                         <Input
                           value={config.serverIP}
                           onChange={(e) => updateConfig({ serverIP: e.target.value })}
-                          className="h-8 text-sm bg-slate-900/50 border-slate-700 w-48"
+                          placeholder="optional: only used in a dnsmasq dhcp-boot line"
+                          className="h-8 text-sm bg-slate-900/50 border-slate-700 w-72"
                         />
                       </div>
                     </div>

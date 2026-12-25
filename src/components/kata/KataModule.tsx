@@ -1,11 +1,10 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Separator } from "@/components/ui/separator";
 import {
   Boxes,
   Upload,
@@ -26,7 +25,8 @@ import { Configuration } from "./Configuration";
 import { MetricsDashboard } from "./MetricsDashboard";
 import { KernelDetail } from "./KernelDetail";
 import { ExportImage } from "./ExportImage";
-import type { Sandbox } from "@/lib/kata-mock";
+import type { Sandbox } from "@/lib/kata-types";
+import { fetchHostInfo, type HostInfo } from "@/lib/backend/adapter";
 
 type View = "sandboxes" | "import" | "kernel" | "export" | "guide" | "configuration" | "metrics";
 
@@ -44,6 +44,11 @@ export function KataModule() {
   const [activeView, setActiveView] = useState<View>("sandboxes");
   const [selectedSandbox, setSelectedSandbox] = useState<Sandbox | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [host, setHost] = useState<HostInfo | null>(null);
+
+  useEffect(() => {
+    fetchHostInfo().then(setHost, () => setHost(null));
+  }, []);
 
   const handleSelectSandbox = (sandbox: Sandbox) => {
     setSelectedSandbox(sandbox);
@@ -164,12 +169,22 @@ export function KataModule() {
             )}
           </div>
           <div className="flex items-center gap-2">
-            <Badge variant="outline" className="border-emerald-700 text-emerald-400 text-[10px]">
-              kata-runtime 2.5
-            </Badge>
-            <Badge variant="outline" className="border-slate-600 text-slate-400 text-[10px]">
-              node: worker-01
-            </Badge>
+            {host && (
+              <>
+                <Badge
+                  variant="outline"
+                  className={cn(
+                    "text-[10px]",
+                    host.kataVersion ? "border-emerald-700 text-emerald-400" : "border-amber-700 text-amber-400"
+                  )}
+                >
+                  {host.kataVersion ? `kata-runtime ${host.kataVersion}` : "kata-runtime not found"}
+                </Badge>
+                <Badge variant="outline" className="border-slate-600 text-slate-400 text-[10px]">
+                  host: {host.hostname}
+                </Badge>
+              </>
+            )}
           </div>
         </header>
 

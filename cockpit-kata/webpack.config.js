@@ -1,13 +1,12 @@
 const path = require("path");
-const fs = require("fs");
 const CopyPlugin = require("copy-webpack-plugin");
 const MiniCssExtractPlugin = require("mini-css-extract-plugin");
 
-// Resolve cockpit.js — in a real Cockpit build, this is provided by
-// cockpit-bridge at runtime. For development, we use a stub.
-const cockpitJsPath = fs.existsSync("/usr/share/cockpit/cockpit.js")
-  ? "/usr/share/cockpit/cockpit.js"
-  : path.resolve(__dirname, "src/cockpit-stub.js");
+// The application code lives in the project root's src/; this folder holds
+// the Cockpit entry point, styles and build configuration. cockpit.js is
+// not bundled: Cockpit serves it (../base1/cockpit.js in index.html) and it
+// defines window.cockpit.
+const APP_SRC = path.resolve(__dirname, "../src");
 
 module.exports = {
   mode: "production",
@@ -22,16 +21,22 @@ module.exports = {
   resolve: {
     extensions: [".ts", ".tsx", ".js", ".jsx"],
     alias: {
-      // Map @/ imports to the src directory
-      "@": path.resolve(__dirname, "src"),
+      // Map @/ imports to the shared application source
+      "@": APP_SRC,
     },
+    // ../src has no node_modules of its own here; resolve packages from
+    // this folder's install first.
+    modules: [path.resolve(__dirname, "node_modules"), "node_modules"],
   },
   module: {
     rules: [
       {
         test: /\.tsx?$/,
         exclude: /node_modules/,
-        use: "ts-loader",
+        use: {
+          loader: "ts-loader",
+          options: { onlyCompileBundledFiles: true },
+        },
       },
       {
         test: /\.css$/,
@@ -50,6 +55,9 @@ module.exports = {
     new CopyPlugin({
       patterns: [
         { from: "manifest.json", to: "." },
+        // Cockpit opens tools.index as index.html — without it the menu
+        // entry led to a not-found page.
+        { from: "src/index.html", to: "." },
         { from: "src/assets", to: "assets", noErrorOnMissing: true },
       ],
     }),
@@ -61,8 +69,9 @@ module.exports = {
   },
   // Source maps for debugging in Cockpit's dev tools
   devtool: "source-map",
-  // Don't bundle cockpit.js — it's provided by Cockpit at runtime
-  externals: {
-    cockpit: "commonjs2 cockpit",
+  // One self-contained bundle served from the local Cockpit bridge
+  performance: {
+    maxAssetSize: 600 * 1024,
+    maxEntrypointSize: 600 * 1024,
   },
 };

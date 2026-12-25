@@ -1,278 +1,184 @@
-# Quick Start Guide — Cockpit Kata Containers
+# Quick Start: Cockpit Kata Containers
 
-This guide walks you through installing and running Cockpit Kata Containers in both **standalone mode** (for development and demo) and **Cockpit module mode** (for production use on a real Kata host).
-
----
+This guide installs the module into Cockpit on a host that runs Kata Containers. The module has no server of its own: Cockpit serves it and runs every host command through its bridge, so it only works when opened from Cockpit.
 
 ## Table of Contents
 
-1. [Standalone Mode (No Kata Required)](#1-standalone-mode-no-kata-required)
-2. [Cockpit Module Mode (Production)](#2-cockpit-module-mode-production)
-3. [Verifying the Installation](#3-verifying-the-installation)
-4. [Common Issues and Fixes](#4-common-issues-and-fixes)
-5. [Next Steps](#5-next-steps)
+1. [Prerequisites](#1-prerequisites)
+2. [Install with the installer](#2-install-with-the-installer)
+3. [Install by hand](#3-install-by-hand)
+4. [Verify the installation](#4-verify-the-installation)
+5. [Common issues](#5-common-issues)
+6. [Next steps](#6-next-steps)
 
 ---
 
-## 1. Standalone Mode (No Kata Required)
+## 1. Prerequisites
 
-Use standalone mode to explore the UI, develop features, or demo the module without a Kata Containers installation. All data comes from the mock layer — no real sandboxes, images, or configuration files are needed.
+| Requirement | Version | Notes |
+|------------|---------|-------|
+| Cockpit | 286+ | `cockpit-bridge --version` |
+| kata-runtime | 2.5+ | [Kata install docs](https://github.com/kata-containers/kata-containers/blob/main/docs/install/README.md) |
+| containerd | 1.6+ | CRI runtime |
+| crictl | 1.25+ | needed by the Sandboxes view |
+| KVM | enabled | firmware VT-x/AMD-V + kernel module |
+| Node.js / npm | 18+ / 9+ | building the module only |
+| tar, cpio, gzip, file | any | import checks and PXE export |
+| kata-monitor | any | Metrics view (optional) |
 
-### Prerequisites
-
-| Requirement | Version | Check Command |
-|------------|---------|---------------|
-| Node.js | 18+ | `node --version` |
-| npm | 9+ | `npm --version` |
-| (or) bun | 1+ | `bun --version` |
-
-### Steps
-
-```bash
-# 1. Clone the repository
-git clone <repo-url> cockpit-kata-containers
-cd cockpit-kata-containers
-
-# 2. Install dependencies
-npm install
-
-# 3. Start the development server
-npm run dev
-```
-
-The app runs at **http://localhost:3000**. You should see the Kata Containers module with:
-
-- 5 mock sandboxes (3 running, 1 stopped, 1 error)
-- 4 pre-imported images (1 with validation errors)
-- 4 runtime configurations (kata-qemu, kata-clh, kata-fc, kata-dragonball)
-- Simulated metrics for running sandboxes
-
-### What You Can Do
-
-| Feature | How to Try It |
-|---------|---------------|
-| Browse sandboxes | Click "Sandboxes" in the sidebar — view the table, click a row for details |
-| View sandbox detail | Click any sandbox name — see Overview, Metrics, Network, Console tabs |
-| Import an image | Click "Import Image" — walk through the 4-step wizard with any `.tar.gz` or `.img` file |
-| Export an image | Click "Export" — select a QCrows image, choose qcow2/ISO/PXE format, configure options, click Export |
-| Inspect kernel | Click "Kernel" — view kernel config, boot params, hypervisor compatibility, and regenerate initrd |
-| Push via PXE | Click "Import Image" → violet Radio button on any QCrows image → configure TFTP and push |
-| Build a custom image | Click "Build Guide" — follow rootfs or initrd instructions with progress tracking |
-| Edit configuration | Click "Configuration" — select a profile, click "Edit Config", modify TOML, save |
-| View metrics | Click "Metrics" — see aggregate stats and per-sandbox breakdowns |
-
-### Environment Variables (Optional)
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `PORT` | 3000 | Development server port |
-| `KATA_IMAGE_DIR` | /tmp/kata-uploads | Directory for uploaded images (standalone mode) |
-
----
-
-## 2. Cockpit Module Mode (Production)
-
-Use Cockpit module mode on a host that runs Kata Containers. The module communicates with `kata-runtime`, `crictl`, `kata-monitor`, and the container runtime via Cockpit's bridge APIs.
-
-### Prerequisites
-
-| Requirement | Version | Install |
-|------------|---------|---------|
-| Cockpit | 286+ | OS package manager |
-| kata-runtime | 2.5+ | See [Kata Containers docs](https://github.com/kata-containers/kata-containers#install) |
-| containerd | 1.6+ | OS package manager |
-| crictl | 1.25+ | OS package manager |
-| KVM support | enabled | BIOS/UEFI + kernel module |
-| Node.js | 18+ | For building the module only |
-| npm | 9+ | For building the module only |
-
-### Verify KVM Support
+Check KVM and Kata:
 
 ```bash
-# Check if KVM is available
-ls -la /dev/kvm
-
-# Check if KVM kernel module is loaded
-lsmod | grep kvm
-
-# If not loaded, load it
-sudo modprobe kvm_intel   # Intel CPUs
-sudo modprobe kvm_amd     # AMD CPUs
-```
-
-### Verify Kata Installation
-
-```bash
-# Check kata-runtime version
+ls -la /dev/kvm                       # must exist
+lsmod | grep kvm                      # else: sudo modprobe kvm_intel  (or kvm_amd)
 kata-runtime --version
-
-# Run the built-in host check
 kata-runtime check
 ```
 
-### Build and Install the Module
+---
+
+## 2. Install with the installer
 
 ```bash
-# 1. Enter the Cockpit module directory
-cd cockpit-kata/
-
-# 2. Install build dependencies
-npm install
-
-# 3. Build the production bundle
-npm run build
-# Output: dist/index.js, dist/index.js.map, dist/manifest.json
-
-# 4. Install to Cockpit's package directory
-sudo cp -r dist/ /usr/share/cockpit/kata/
-
-# 5. Verify Cockpit sees the module
-cockpit-bridge --packages | grep kata
-# Expected output: kata
+./installer.sh --check                 # prerequisites only, no changes
+sudo ./installer.sh                    # packages, QCrows tools, build, deploy
 ```
 
-### Development Install (Symlink)
+The installer:
+- installs distribution packages (cockpit, nodejs, npm, qemu, libvirt; kata-containers on Fedora),
+- installs `qcrows-pack`, `qcrows-verify`, `qcrows-inspect`, `qcrows-export` and `qcrows-initrd-regen` to `/usr/local/bin`,
+- builds the module with `npm ci && npm run build` and copies `dist/` to `/usr/share/cockpit/kata`,
+- creates the `kata-qemu`, `kata-clh`, `kata-fc` and `kata-dragonball` RuntimeClasses when `kubectl` is present.
 
-For iterative development, use a symlink instead of copying:
+It does **not** enable or start services, start kata-monitor, or download prebuilt binaries. Add `--enable-services` to enable and start `cockpit.socket`, `containerd` and `libvirtd`, or run the `systemctl enable --now …` lines it prints. Its log goes to a new `cockpit-kata-install.*.log` file in `$TMPDIR` (or `/tmp`); the path is printed at the end.
+
+---
+
+## 3. Install by hand
+
+### Build and deploy
 
 ```bash
 cd cockpit-kata/
-npm install
-npm run devel-install   # Creates ~/.local/share/cockpit/kata → $(pwd)
+npm ci
+npm run build                          # dist/index.html, index.js, index.css, manifest.json
+sudo mkdir -p /usr/share/cockpit/kata
+sudo cp -r dist/. /usr/share/cockpit/kata/
+cockpit-bridge --packages | grep kata  # expected: kata
 ```
 
-Changes are not live — you need to rebuild (`npm run build`) and refresh the browser. For auto-rebuild:
+### QCrows tools
 
 ```bash
-npm run watch            # Rebuilds on every file change
+sudo install -m 0755 qcrows-pack qcrows-verify qcrows-inspect qcrows-export qcrows-initrd-regen /usr/local/bin/
 ```
 
-### Start kata-monitor (For Metrics)
+The Import, Kernel and Export views call `qcrows-verify`, `qcrows-export` and `qcrows-initrd-regen` from `PATH`.
 
-The Metrics Dashboard requires `kata-monitor` running as a Prometheus endpoint:
+### Development install
 
 ```bash
-# Start kata-monitor on the default port (8090)
-sudo kata-monitor --listen-address 127.0.0.1:8090 &
+cd cockpit-kata/
+npm ci
+npm run devel-install                  # ~/.local/share/cockpit/kata → $(pwd)/dist
+npm run watch                          # rebuild on change; reload the Cockpit page
+```
 
-# Verify it's running
+### kata-monitor (Metrics view)
+
+```bash
+sudo kata-monitor --listen-address 127.0.0.1:8090
 curl -s http://127.0.0.1:8090/metrics | head -5
 ```
 
-If you use a different address or port, update the CSP in `cockpit-kata/manifest.json`:
+The module reaches kata-monitor through the Cockpit bridge on `127.0.0.1:8090`.
 
-```json
-"content-security-policy": "default-src 'self'; connect-src 'self' http://YOUR_ADDRESS:YOUR_PORT ws:; ..."
-```
-
-### Access Cockpit
+### Cockpit
 
 ```bash
-# Start Cockpit (if not already running)
 sudo systemctl enable --now cockpit.socket
-
-# Open in browser
-# https://<host-ip>:9090
+# then open https://<host>:9090 and choose "Kata Containers"
 ```
 
-Navigate to **Kata Containers** in the Cockpit sidebar.
-
 ---
 
-## 3. Verifying the Installation
+## 4. Verify the installation
 
-### Standalone Mode
-
-1. Open http://localhost:3000
-2. You should see the sidebar with 7 navigation items
-3. Click "Sandboxes" — 5 mock sandboxes should appear
-4. Click "Import Image" — the wizard should load with drag-and-drop zone
-5. Click "Export" — QCrows image list with qcow2/ISO/PXE format selector
-6. Click "Kernel" — kernel config viewer with hypervisor compatibility matrix
-7. Click "Configuration" — 4 runtime profiles should be listed
-8. Open browser DevTools (F12) — check for console errors (there should be none)
-
-### Cockpit Module Mode
-
-1. Open Cockpit at https://\<host\>:9090
-2. Navigate to "Kata Containers" in the sidebar
-3. The sandbox list should show real Kata sandboxes (if any are running)
-4. Click "Configuration" — you should see the actual `configuration.toml` files from `/usr/share/defaults/kata-containers/`
-5. Click "Edit Config" on a profile — modify a value, click Save, then verify the file was updated:
+1. Open Cockpit (`https://<host>:9090`) and choose **Kata Containers**. The header shows the host name and the kata-runtime version (or "kata-runtime not found").
+2. **Sandboxes** lists pods with a `kata-*` RuntimeClass. Without crictl the view says so.
+3. **Configuration** lists the profiles found in `/etc/kata-containers/` or `/usr/share/defaults/kata-containers/`. Edit one, save (Cockpit asks for administrative access), and check the file:
    ```bash
-   cat /usr/share/defaults/kata-containers/configuration-qemu.toml
+   cat /etc/kata-containers/configuration-qemu.toml 2>/dev/null \
+     || cat /usr/share/defaults/kata-containers/configuration-qemu.toml
    ```
+4. **Import Image**: drop a `.qcrows.gz` made with `qcrows-pack`, run **Validate QCrows Archive**, then **Import QCrows Image**. The archive appears in the QCrows list and in the **Kernel** and **Export** views:
+   ```bash
+   ls /usr/share/kata-containers/ /var/lib/kata-containers/qcrows/
+   ```
+5. **Metrics** shows "kata-monitor is not running" until kata-monitor answers on `127.0.0.1:8090`.
+
+Opened outside Cockpit (for example `dist/index.html` from disk), every view reports that the module runs inside Cockpit.
 
 ---
 
-## 4. Common Issues and Fixes
+## 5. Common issues
 
-### "cockpit-bridge --packages" doesn't show kata
-
-**Cause:** The module files aren't in the right directory or Cockpit hasn't refreshed its cache.
+### `cockpit-bridge --packages` doesn't show kata
 
 ```bash
-# Verify the files are there
-ls -la /usr/share/cockpit/kata/
-# Should show: index.js, index.js.map, manifest.json
-
-# Restart Cockpit to pick up new packages
+ls -la /usr/share/cockpit/kata/        # index.html, index.js, index.css, manifest.json
 sudo systemctl restart cockpit
 ```
 
 ### kata-runtime check fails
 
-**Cause:** KVM not available, kata-runtime not installed, or wrong container runtime.
-
 ```bash
-# Check KVM
 ls /dev/kvm
-
-# Check containerd CRI socket
 ls /run/containerd/containerd.sock
-
-# Check kata-runtime
-which kata-runtime
-kata-runtime --version
-
-# Full diagnostic
+command -v kata-runtime && kata-runtime --version
 kata-runtime check
 ```
 
-### Metrics Dashboard shows "kata-monitor not running"
+### "Could not list Kata sandboxes"
 
-**Cause:** `kata-monitor` is not started or not on port 8090.
+The message under it is crictl's error. Common causes: crictl not installed, or no `/etc/crictl.yaml` pointing at the containerd socket:
 
 ```bash
-# Start it
-sudo kata-monitor --listen-address 127.0.0.1:8090 &
-
-# Or if it's on a different port, update the CSP in manifest.json
+printf 'runtime-endpoint: unix:///run/containerd/containerd.sock\n' | sudo tee /etc/crictl.yaml
+sudo crictl pods
 ```
 
-### Build fails with TypeScript errors
+### QCrows import is not offered
+
+`qcrows-verify` failed; its FAIL lines are shown in the wizard. Run it by hand for the full report:
 
 ```bash
-# Clear caches
-rm -rf cockpit-kata/node_modules cockpit-kata/dist
-cd cockpit-kata && npm install && npm run build
+qcrows-verify image.qcrows.gz
+```
+
+### Metrics shows "kata-monitor is not running"
+
+```bash
+sudo kata-monitor --listen-address 127.0.0.1:8090
+```
+
+### Build fails
+
+```bash
+cd cockpit-kata
+rm -rf node_modules dist
+npm ci && npm run lint && npm run build
 ```
 
 ### Blank page in Cockpit
 
-**Cause:** CSP blocking the module's scripts or network requests.
-
-1. Open browser DevTools → Console
-2. Look for CSP violation messages
-3. Update `manifest.json`'s `content-security-policy` to allow the required origins
+Open the browser console on the Cockpit page and look for errors from `index.js` or CSP messages; the policy is in `cockpit-kata/manifest.json`.
 
 ---
 
-## 5. Next Steps
+## 6. Next steps
 
-Once the module is running:
-
-1. **Create a RuntimeClass** — Set up Kubernetes RuntimeClasses that reference your Kata configurations:
+1. **RuntimeClass**: the installer creates them when `kubectl` is present; by hand:
    ```bash
    kubectl apply -f - <<EOF
    apiVersion: node.k8s.io/v1
@@ -282,25 +188,20 @@ Once the module is running:
    handler: kata-qemu
    EOF
    ```
-
-2. **Launch a Kata pod** — Deploy a pod using the RuntimeClass:
+2. **Run a Kata pod**:
    ```bash
-   kubectl run nginx-kata --image=nginx --runtimeclass=kata-qemu
+   kubectl apply -f - <<EOF
+   apiVersion: v1
+   kind: Pod
+   metadata:
+     name: nginx-kata
+   spec:
+     runtimeClassName: kata-qemu
+     containers:
+       - name: nginx
+         image: nginx
+   EOF
    ```
-
-3. **Import a custom image** — Use the Import Image wizard to bring in a rootfs or initrd with your application pre-installed.
-
-4. **Build your own image** — Follow the Build Guide to create a custom Kata container image from scratch.
-
-5. **Configure runtime settings** — Use the Configuration view to tune vCPU, memory, and boot parameters per VMM profile.
-
-6. **Export for deployment** — Use the Export view to convert a QCrows image to qcow2 (QEMU VM), ISO (live USB), or PXE (network boot).
-
-7. **Install QCrows CLI tools** — The automated installer deploys five CLI tools to `/usr/local/bin/`:
-   ```bash
-   qcrows-pack      # Create .qcrows archives
-   qcrows-verify    # Verify .qcrows integrity
-   qcrows-inspect   # Read .qcrows metadata
-   qcrows-export    # Export to qcow2, ISO, or PXE
-   qcrows-initrd-regen  # Regenerate initrd (env-aware)
-   ```
+3. **Build an image**: follow the **Build Guide** view (kata-agent is built from source), pack it with `qcrows-pack`, and import it.
+4. **Tune profiles**: vCPU, memory and kernel parameters per hypervisor in **Configuration**.
+5. **Export**: turn a library archive into qcow2, an ISO, or a PXE entry from **Export** or `qcrows-export`.

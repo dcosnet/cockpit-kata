@@ -1,0 +1,32 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "commonjs",
+    "target": "ES2022",
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
+    "jsx": "react-jsx",
+    "sourceMap": false,
+    "outDir": "./.test-build",
+    "rootDir": "..",
+    "types": [
+      "node"
+    ],
+    "paths": {}
+  },
+  "include": [
+    "cockpit.d.ts",
+    "../src/lib/kata-types.ts",
+    "../src/lib/qcrows-toml.ts",
+    "../src/lib/prometheus.ts",
+    "../src/lib/backend",
+    "test"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    ".test-build"
+  ]
+}

@@ -5,10 +5,8 @@ import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Separator } from "@/components/ui/separator";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Cpu,
   CheckCircle2,
@@ -25,7 +23,6 @@ import {
   RefreshCw,
 } from "lucide-react";
 import {
-  fetchQCrowsImages,
   KATA_REQUIRED_KERNEL_OPTIONS,
   KATA_RECOMMENDED_KERNEL_OPTIONS,
   HYPERVISOR_KERNEL_FORMAT,
@@ -37,26 +34,40 @@ import {
   type QCrowsBootParams,
   type InitrdRegenConfig,
   type InitrdRegenResult,
-} from "@/lib/kata-mock";
-import { regenInitrd } from "@/lib/backend/adapter";
+} from "@/lib/kata-types";
+import { errorText, fetchQCrowsImages, regenInitrd } from "@/lib/backend/adapter";
+import { installNames } from "@/lib/qcrows-toml";
 
 export function KernelDetail() {
   const [images, setImages] = useState<QCrowsImage[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedImage, setSelectedImage] = useState<QCrowsImage | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchQCrowsImages().then((data) => {
-      setImages(data);
-      if (data.length > 0) setSelectedImage(data[0]);
-      setLoading(false);
-    });
+    fetchQCrowsImages()
+      .then((data) => {
+        setImages(data);
+        if (data.length > 0) setSelectedImage(data[0]);
+      })
+      .catch((err: unknown) => setLoadError(errorText(err)))
+      .finally(() => setLoading(false));
   }, []);
 
   if (loading) {
     return (
       <div className="flex items-center justify-center h-64">
         <div className="animate-pulse text-slate-400">Loading kernel images...</div>
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="flex flex-col items-center justify-center h-64 text-slate-400">
+        <AlertTriangle className="h-8 w-8 text-amber-400 mb-2" />
+        <p className="text-sm">Could not read the QCrows library</p>
+        <p className="text-xs text-slate-500 mt-1">{loadError}</p>
       </div>
     );
   }
@@ -142,12 +153,12 @@ function KernelDetailView({ image }: { image: QCrowsImage }) {
     try {
       const result = await regenInitrd(image, regenConfig);
       setRegenResult(result);
-    } catch {
+    } catch (err: unknown) {
       setRegenResult({
         success: false, output: "", sizeMB: 0, vmm: regenConfig.vmm || "qemu",
         format: regenConfig.format || "cpio-gzip", initStyle: regenConfig.initStyle || "busybox",
         kernelVersion: meta.kernelVersion, moduleCount: 0,
-        messages: [], errors: ["Initrd regeneration failed unexpectedly"],
+        messages: [], errors: [errorText(err)],
       });
     } finally {
       setRegening(false);
@@ -900,24 +911,24 @@ function BuildInfoPanel({ image }: { image: QCrowsImage }) {
         <CardContent className="px-4 pb-4 space-y-2">
           <PathRow
             label="Kernel binary"
-            path={`/usr/share/kata-containers/vmlinuz-${meta.kernelVersion}.container`}
+            path={`/usr/share/kata-containers/${installNames(meta).kernel}`}
             exists={meta.kernelIncluded}
           />
           <PathRow
             label="Kernel config"
-            path={`/usr/share/kata-containers/config-${meta.kernelVersion}.container`}
+            path={`/usr/share/kata-containers/${installNames(meta).kernelConfig}`}
             exists={meta.kernelConfigValid}
           />
           {meta.initrdIncluded && (
             <PathRow
               label="Initrd"
-              path={`/usr/share/kata-containers/kata-${meta.name}-initrd.img`}
+              path={`/usr/share/kata-containers/${installNames(meta).initrd}`}
               exists={true}
             />
           )}
           <PathRow
             label="Rootfs"
-            path={`/usr/share/kata-containers/kata-${meta.name}-rootfs${meta.rootfsType === "tar-gzip" ? ".tar.gz" : meta.rootfsType === "tar-xz" ? ".tar.xz" : ".tar.zst"}`}
+            path={`/usr/share/kata-containers/${installNames(meta).rootfs}`}
             exists={true}
           />
           {meta.bootParamsIncluded && (

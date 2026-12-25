@@ -40,7 +40,7 @@ example.qcrows.gz       (gzip-compressed tar)
 example.qcrows.tar.gz   (also valid)
 ```
 
-The tar archive must use **PAX** (POSIX.1-2001) format for extended attributes. All paths inside the archive are relative.
+The tar archive must use **PAX** (POSIX.1-2001) format for extended attributes. All paths inside the archive are relative, `./`-prefixed, sorted; members carry uid/gid 0, empty uname/gname, and mtime 0; gzip output (`.gz`) is written with `gzip -n` (no name/timestamp in the header). Together these make the **container deterministic** — the only run-to-run variance between two packs of the same inputs is the wall-clock provenance inside `metadata.toml` / `build.toml` themselves. `qcrows-pack` and `qcrows-initrd-regen --in-place` emit exactly this profile (GNU-format archives from older tool versions remain valid input for consumers).
 
 ### 2.2 Directory Layout
 
@@ -50,7 +50,7 @@ example.qcrows/
 ├── menu.toml               # REQUIRED — Cockpit UI menu entry
 ├── hashes.sha256           # REQUIRED — integrity verification
 ├── rootfs.tar.gz           # REQUIRED — guest OS filesystem
-├── initrd.img              # ONE OF — initial ramdisk (initrd/initramfs/cramfs)
+├── initrd.img              # OPTIONAL (warn) — initial ramdisk (initrd/initramfs/cramfs)
 ├── initrd.cpio.gz          #   alternative initrd format
 ├── initrd.cramfs           #   alternative cramfs format
 ├── kernel/                 # REQUIRED — guest kernel binary + config
@@ -131,7 +131,7 @@ protocol = "vsock"
 | image | created_at | string | no | ISO 8601 timestamp |
 | image.compatibility | hypervisors | [string] | yes | Supported VMM backends |
 | image.compatibility | kata_runtime_min | string | no | Minimum kata-runtime version |
-| image.compatibility | kata_runtime_max | string | no | Maximum kata-runtime version |
+| image.compatibility | kata_runtime_max | string | no | Maximum kata-runtime version (optional; qcrows-pack does not emit it) |
 | image.resources | min_vcpus | int | no | Minimum vCPU count |
 | image.resources | min_memory_mb | int | no | Minimum memory in MiB |
 | image.resources | recommended_vcpus | int | no | Recommended vCPU count |
@@ -139,6 +139,9 @@ protocol = "vsock"
 | kernel | version | string | yes | Guest kernel version string |
 | kernel | included | bool | yes | Whether kernel/ directory is present |
 | kernel | path | string | conditional | Required if included=true |
+| kernel | format | string | no | "vmlinuz" (bzImage) or "vmlinux" (ELF) — emitted by qcrows-pack and the AI-LSC exporter |
+| kernel | config_path | string | no | Emitted by qcrows-pack / AI-LSC ("kernel/config") |
+| kernel | size_mb | int | no | Emitted by qcrows-pack / AI-LSC |
 | initrd | included | bool | yes | Whether initrd is present |
 | initrd | type | string | conditional | Required if included=true |
 | initrd | path | string | conditional | Required if included=true |
@@ -146,7 +149,7 @@ protocol = "vsock"
 | rootfs | path | string | yes | Relative path to rootfs archive |
 | rootfs | size_mb | int | no | Approximate uncompressed size |
 | agent | name | string | no | Agent binary name |
-| agent | version | string | no | Agent version |
+| agent | version | string | no | Agent version (optional; qcrows-pack does not emit it) |
 | agent | protocol | string | no | Communication protocol (always "vsock" for Kata) |
 
 ---
@@ -198,15 +201,17 @@ edit_config = true
 SHA-256 checksums for every file in the archive (except this file itself). Format follows the `sha256sum` output format.
 
 ```
-4a2b3c...  metadata.toml
-7f8e9d...  menu.toml
-1a2b3c...  rootfs.tar.gz
-5d6e7f...  initrd.img
-8a9b0c...  kernel/vmlinuz
-3d4e5f...  kernel/config
-9a0b1c...  boot-params.conf
-2e3f4a...  build.toml
+4a2b3c...  ./metadata.toml
+7f8e9d...  ./menu.toml
+1a2b3c...  ./rootfs.tar.gz
+5d6e7f...  ./initrd.img
+8a9b0c...  ./kernel/vmlinuz
+3d4e5f...  ./kernel/config
+9a0b1c...  ./boot-params.conf
+2e3f4a...  ./build.toml
 ```
+
+Entries are `./`-prefixed (the tool hashes the staging tree with `find . -type f | sort -z | xargs -0 sha256sum`, which is exactly how `sha256sum -c` expects them back).
 
 Verification procedure:
 1. Extract the archive to a temp directory
@@ -233,9 +238,9 @@ The rootfs must contain:
 
 ---
 
-#### `initrd.*` — Initial Ramdisk (ONE OF REQUIRED)
+#### `initrd.*` — Initial Ramdisk (OPTIONAL, recommended)
 
-The initial ramdisk loaded into VM memory at boot. At least one of initrd or cramfs must be present.
+The initial ramdisk loaded into VM memory at boot. An image without any initrd verifies with a **warning** ("one of initrd/cramfs is recommended") — `qcrows-verify` never fails on it.
 
 | Format | Extension | Use Case |
 |--------|-----------|----------|
@@ -262,15 +267,15 @@ When importing a QCrows image, the consumer MUST:
 
 1. **Verify kernel binary exists** — At least one of `kernel/vmlinuz` or `kernel/vmlinux` must be present
 2. **Verify kernel config exists** — `kernel/config` must be present and parseable
-3. **Verify kernel version** — The version string embedded in the kernel binary must match `kernel.version` in `metadata.toml`
-4. **Check required Kata config options** — The kernel config must have these options enabled:
+3. **Verify kernel version** — SHOULD match the version string in `metadata.toml` (not currently enforced by `qcrows-verify`)
+4. **Check required Kata config options** — shortfalls are **warnings, never failures** (matching `qcrows-verify`'s exit semantics):
    - `CONFIG_VSOCKETS=y` — vsock communication for kata-agent
    - `CONFIG_VIRTIO=y` — virtio device support
    - `CONFIG_VIRTIO_PCI=y` (or `CONFIG_VIRTIO_MMIO=y`) — virtio transport
    - `CONFIG_DEVTMPFS=y` — device tmpfs for /dev
    - `CONFIG_DEVTMPFS_MOUNT=y` — auto-mount devtmpfs
-5. **Check kernel format** — The binary must be a valid ELF (vmlinux) or bzImage (vmlinuz) depending on the declared type
-6. **Check kernel size** — Warn if kernel exceeds 100MiB (uncompressed) or 50MiB (compressed)
+5. **Check kernel format** — The binary must carry valid magic: bzImage (`HdrS` at offset 0x202) for vmlinuz, ELF (`\x7fELF`) for vmlinux. Checked on the bytes themselves — no `file(1)` subprocess.
+6. **Check kernel size** — Warn if the kernel binary exceeds 100 MiB.
 
 **Hypervisor–Kernel Format Requirements:**
 
@@ -411,19 +416,23 @@ The `qcrows-pack` tool (see Section 4) takes a build output directory and a set 
 ### 3.2 Importing into Cockpit
 
 ```
-Drag .qcrows into Cockpit UI
+Drop .qcrows(.gz) into the Cockpit Kata module
          │
          ▼
-   1. Extract to /tmp/qcrows-xxx/
-   2. Verify hashes.sha256
-   3. Read metadata.toml → validate format version, arch, compatibility
-   4. Read menu.toml → render UI entry
-   5. Copy rootfs → /usr/share/kata-containers/
-   6. Copy initrd → /usr/share/kata-containers/
-   7. Copy kernel → /usr/share/kata-containers/ (if included)
-   8. Update configuration.toml with new paths + boot params
-   9. Register in Cockpit's image catalog
+   1. Upload to a root-only staging directory (/var/tmp/cockpit-kata.XXXXXXXX/)
+   2. qcrows-verify: required files, hashes.sha256, metadata, kernel format and config
+   3. Read metadata.toml, menu.toml, build.toml, kernel/config, boot-params.conf
+   4. Check image.arch against the host; init and kata-agent in the rootfs;
+      which listed hypervisors have a profile on the host
+   5. Install kernel, kernel config, rootfs, initrd → /usr/share/kata-containers/
+   6. For each listed hypervisor with a profile: set kernel (and initrd when
+      included), append boot-params.conf to kernel_params
+   7. Copy the archive into the library: /var/lib/kata-containers/qcrows/
 ```
+
+A rootfs tarball is never written to a profile's `image =` setting, which
+takes a raw disk image; archives without an initrd need one built
+(`qcrows-initrd-regen`) before Kata can boot them.
 
 ### 3.3 Verification
 
@@ -795,7 +804,7 @@ QCrows format versions follow semver. The `format_version` field in `metadata.to
 | 0.2.1 | Draft | Added `qcrows-export` tool for qcow2 and ISO export; ISO layout specification with `/kata/` deployment bundle; qcow2 partitioning and bootloader configuration |
 | 0.2.2 | Draft | Added `qcrows-initrd-regen` tool for environment-aware initrd regeneration; VMM kernel module matrix (QEMU/CLH/Firecracker/Dragonball); compression auto-detection from kernel config; init style detection (systemd/openrc/busybox); initrd validation pipeline |
 
-Breaking changes in the format will increment the major version. Consumers MUST reject images with an unsupported `format_version`.
+Breaking changes in the format will increment the major version. Consumers gate `format_version` uniformly: **reject** (hard fail) versions newer than the verifier knows — anything above **0.2.x** — or unparseable values; **warn** on legacy **<0.2.0**; pass 0.2.x. (`qcrows-verify` and the SysDeck bridge implement this identical rule.)
 
 ---
 

@@ -369,13 +369,13 @@ detect_kernel_version() {
 
   # Extract version string from the kernel binary
   local ver
-  ver=$(strings "$kernel_file" 2>/dev/null | grep -oP '^\d+\.\d+\.\d+' | head -1 || true)
+  ver=$(strings "$kernel_file" 2>/dev/null | grep -oE '^[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
   [[ -n "$ver" ]] && { echo "$ver"; return; }
 
   # Fallback: extract from kernel config
   if [[ -n "$KERNEL_CONFIG" && -f "$KERNEL_CONFIG" ]]; then
     local kv
-    kv=$(grep "^CONFIG_VERSION_SIGNATURE=" "$KERNEL_CONFIG" 2>/dev/null | head -1 | grep -oP '\d+\.\d+\.\d+' | head -1 || true)
+    kv=$(grep "^CONFIG_VERSION_SIGNATURE=" "$KERNEL_CONFIG" 2>/dev/null | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
     [[ -n "$kv" ]] && { echo "$kv"; return; }
   fi
 
@@ -654,14 +654,19 @@ do_pack() {
   fi
 
   # ── 13. Create archive ─────────────────────────────────────────────
+  # Reproducible, spec-strict emission (matches the AI-LSC exporter):
+  # PAX format (spec §2.1), sorted members, mtime 0, uid/gid 0, and
+  # gzip -n so the compressed header carries no name/timestamp —
+  # identical inputs produce identical bytes on every host.
   local output_file="$OUTPUT"
+  local tar_flags=(--format=pax --mtime=@0 --owner=0 --group=0 --numeric-owner)
   if [[ "$COMPRESS" == "true" ]]; then
     [[ ! "$output_file" == *.gz ]] && output_file="${output_file}.gz"
     log "Creating compressed archive: ${output_file}"
-    (cd "$staging" && tar czf - ./*) > "$output_file"
+    (cd "$staging" && tar "${tar_flags[@]}" -cf - ./*) | gzip -n > "$output_file"
   else
     log "Creating uncompressed archive: ${output_file}"
-    (cd "$staging" && tar cf - ./*) > "$output_file"
+    (cd "$staging" && tar "${tar_flags[@]}" -cf - ./*) > "$output_file"
   fi
 
   local final_size

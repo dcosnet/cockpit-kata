@@ -45,9 +45,21 @@ get_array() {
   echo "$META" | grep -E "^${1}" | head -1 | sed 's/.*= *//' | tr -d '[]"' | sed 's/, */, /g'
 }
 
+# Section-scoped lookup: returns the value of *key* in exactly the
+# section named *section* (header compared literally, so [ build ]
+# does not match [ build.options ]).  Section-awareness matters:
+# a first-match grep reports kernel's size_mb on the rootfs row —
+# same fix the SysDeck bridge made upstream.
 get_section_val() {
   local section="$1" key="$2"
-  echo "$META" | awk "/\[.*${section}.*\]/{found=1} found && /^${key}/{print; exit}"
+  echo "$META" | awk -v sec="$section" -v key="$key" '
+    /^[[:space:]]*\[/ {
+      hdr = $0; gsub(/[\[\][:space:]]/, "", hdr)
+      in_sec = (hdr == sec); next
+    }
+    in_sec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
+      sub(/^[^=]*=[[:space:]]*/, ""); print; exit
+    }'
 }
 
 # ─── Read metadata.toml ────────────────────────────────────────────────────
@@ -65,31 +77,31 @@ echo ""
 echo -e "${GREEN}QCrows Image Inspection${NC}"
 echo -e "${YELLOW}──────────────────────────────────────────────────────${NC}"
 
-printf "$FMT" "Name:" "$(get_val 'name')"
-printf "$FMT" "Version:" "$(get_val 'version')"
-printf "$FMT" "Description:" "$(echo "$META" | grep '^description' | head -1 | sed "s/.*= *//;s/^\"//;s/\"$//")"
-printf "$FMT" "Arch:" "$(get_val 'arch')"
-printf "$FMT" "Created:" "$(get_val 'created_at')"
+printf "$FMT" "Name:" "$(get_section_val image name | tr -d '"')"
+printf "$FMT" "Version:" "$(get_section_val image version | tr -d '"')"
+printf "$FMT" "Description:" "$(get_section_val image description | tr -d '"')"
+printf "$FMT" "Arch:" "$(get_section_val image arch | tr -d '"')"
+printf "$FMT" "Created:" "$(get_section_val image created_at | tr -d '"')"
 echo ""
 echo -e "${YELLOW}Compatibility:${NC}"
 printf "$FMT" "Hypervisors:" "$(get_array 'hypervisors')"
-printf "$FMT" "Kata min:" "$(get_val 'kata_runtime_min')"
+printf "$FMT" "Kata min:" "$(get_section_val image.compatibility kata_runtime_min | tr -d '"')"
 echo ""
 
-# ─── Component details ─────────────────────────────────────────────────────
+# ─── Component details (section-scoped — never cross-row mislabels) ────────
 echo -e "${YELLOW}Components:${NC}"
 
-k_included=$(get_section_val kernel included | sed 's/.*= *//' | tr -d ' ' || echo "false")
-k_version=$(get_section_val kernel version | sed 's/.*= *//' | tr -d '"' || echo "unknown")
-k_format=$(get_section_val kernel format | sed 's/.*= *//' | tr -d '"' || echo "vmlinuz")
-k_size=$(get_section_val kernel size_mb | sed 's/.*= *//' | tr -d ' ' || echo "0")
+k_included=$(get_section_val kernel included | tr -d ' ' || echo "false")
+k_version=$(get_section_val kernel version | tr -d '"' || echo "unknown")
+k_format=$(get_section_val kernel format | tr -d '"' || echo "vmlinuz")
+k_size=$(get_section_val kernel size_mb | tr -d ' ' || echo "0")
 
 printf "$FMT" "Kernel:" "${k_version} (${k_format})"
 printf "$FMT" "Kernel size:" "${k_size} MiB"
-printf "$FMT" "Kernel config:" "$(get_section_val kernel config_path | sed 's/.*= *//' | tr -d '"' || echo "missing")"
-printf "$FMT" "Initrd:" "$(get_val 'type') (included=$(get_val 'included'))"
-printf "$FMT" "Rootfs:" "$(get_val 'type')"
-printf "$FMT" "Rootfs size:" "$(get_val 'size_mb') MiB"
+printf "$FMT" "Kernel config:" "$(get_section_val kernel config_path | tr -d '"' || echo "missing")"
+printf "$FMT" "Initrd:" "$(get_section_val initrd type | tr -d '"') (included=$(get_section_val initrd included | tr -d ' '))"
+printf "$FMT" "Rootfs:" "$(get_section_val rootfs type | tr -d '"')"
+printf "$FMT" "Rootfs size:" "$(get_section_val rootfs size_mb | tr -d ' ') MiB"
 
 boot_included=$(get_section_val boot_params included | sed 's/.*= *//' | tr -d ' ' || echo "false")
 printf "$FMT" "Boot params:" "${boot_included}"

@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,94 +32,8 @@ import {
   Eye,
   Code,
 } from "lucide-react";
-import { fetchRuntimeConfigs, type RuntimeConfig } from "@/lib/kata-mock";
-import { saveRuntimeConfig } from "@/lib/backend/adapter";
-
-// ─── Mock TOML content generator ────────────────────────────────────────
-// In cockpit mode, this would come from cockpit.file().read()
-// In mock mode, we generate representative TOML from the RuntimeConfig
-
-function generateMockToml(config: RuntimeConfig): string {
-  const hypervisorSection = config.hypervisor === "qemu"
-    ? `[hypervisor.qemu]
-path = "/usr/bin/qemu-system-x86_64"
-kernel = "${config.kernelPath}"
-${config.initrdPath ? `initrd = "${config.initrdPath}"` : `image = "${config.imagePath}"`}
-machine_type = "pc"
-default_vcpus = ${config.defaultVCPUs}
-default_memory = ${config.defaultMemoryMB}
-default_max_vcpus = 16
-default_max_memory = 32768
-disable_image = false
-hot_plug_vfio = "root-port"
-pcie_root_port = 0
-firmware = ""
-machine_accelerators = ""
-${config.hypervisor === "qemu" ? `enable_vhost_user_store = true
-vhost_user_store_path = "/var/run/kata-containers/vhost-user/"
-file_backed_mem_root_dir = "/dev/shm/"
-guest_hook_path = "/usr/share/oci/hooks/"` : ""}`
-    : config.hypervisor === "cloud-hypervisor"
-    ? `[hypervisor.cloud-hypervisor]
-path = "/usr/bin/cloud-hypervisor"
-kernel = "${config.kernelPath}"
-${config.imagePath ? `image = "${config.imagePath}"` : `initrd = "${config.initrdPath}"`}
-default_vcpus = ${config.defaultVCPUs}
-default_memory = ${config.defaultMemoryMB}
-default_max_vcpus = 16
-default_max_memory = 32768
-disable_image = false
-hot_plug_vfio = "root-port"
-pcie_root_port = 0`
-    : config.hypervisor === "firecracker"
-    ? `[hypervisor.firecracker]
-path = "/usr/bin/jailer"
-kernel = "${config.kernelPath}"
-${config.imagePath ? `image = "${config.imagePath}"` : `initrd = "${config.initrdPath}"`}
-default_vcpus = ${config.defaultVCPUs}
-default_memory = ${config.defaultMemoryMB}
-default_max_vcpus = 4
-default_max_memory = 8192
-disable_image = false
-jailer_path = "/usr/bin/jailer"
-firecracker_path = "/usr/bin/firecracker"`
-    : `[hypervisor.dragonball]
-path = "/usr/bin/dragonball"
-kernel = "${config.kernelPath}"
-${config.initrdPath ? `initrd = "${config.initrdPath}"` : `image = "${config.imagePath}"`}
-default_vcpus = ${config.defaultVCPUs}
-default_memory = ${config.defaultMemoryMB}
-default_max_vcpus = 16
-default_max_memory = 32768`;
-
-  return `# Kata Containers Configuration
-# Runtime: ${config.name}
-# Hypervisor: ${config.hypervisor}
-# Path: ${config.configPath}
-#
-# This file is in TOML format. Edit with care.
-# Changes take effect after restarting containerd:
-#   sudo systemctl restart containerd
-
-[runtime]
-enable_debug = false
-enable_tracing = false
-disable_new_netns = false
-disable_guest_seccomp = false
-guest_hook_path = "/usr/share/oci/hooks/"
-interception_network = false
-
-${hypervisorSection}
-
-[agent]
-enable_tracing = false
-trace_type = ""
-trace_mode = ""
-
-[netmon]
-enable = false
-`;
-}
+import { type RuntimeConfig } from "@/lib/kata-types";
+import { fetchRuntimeConfigs, saveRuntimeConfig } from "@/lib/backend/adapter";
 
 export function Configuration() {
   const [configs, setConfigs] = useState<RuntimeConfig[]>([]);
@@ -135,18 +49,28 @@ export function Configuration() {
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
 
-  // Live reload (cockpit.file().watch() equivalent)
-  const [liveContent, setLiveContent] = useState<string | null>(null);
+  // Contents written by a successful save, per config id; the displayed
+  // text is this or the file as read from the host.
+  const [savedToml, setSavedToml] = useState<Record<string, string>>({});
+  // Config the user clicked while holding unsaved edits; applied once they
+  // confirm the discard.
+  const [pendingConfig, setPendingConfig] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [viewTab, setViewTab] = useState<"structured" | "raw">("structured");
 
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      const data = await fetchRuntimeConfigs();
-      if (!cancelled) {
-        setConfigs(data);
-        setSelectedConfig(data[0]?.id || null);
-        setLoading(false);
+      try {
+        const data = await fetchRuntimeConfigs();
+        if (!cancelled) {
+          setConfigs(data);
+          setSelectedConfig(data[0]?.id || null);
+        }
+      } catch (e: unknown) {
+        if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) setLoading(false);
       }
     };
     load();
@@ -155,17 +79,9 @@ export function Configuration() {
 
   const activeConfig = configs.find((c) => c.id === selectedConfig);
 
-  // When active config changes, update live content
-  useEffect(() => {
-    if (activeConfig) {
-      const toml = generateMockToml(activeConfig);
-      setLiveContent(toml);
-      if (!editMode) {
-        setEditContent(toml);
-        setOriginalContent(toml);
-      }
-    }
-  }, [activeConfig, editMode]);
+  const liveContent = activeConfig
+    ? savedToml[activeConfig.id] ?? activeConfig.content
+    : null;
 
   const handleEdit = () => {
     if (!liveContent) return;
@@ -185,7 +101,7 @@ export function Configuration() {
       await saveRuntimeConfig(activeConfig.configPath, editContent);
       setSaveSuccess(true);
       setOriginalContent(editContent);
-      setLiveContent(editContent);
+      setSavedToml((prev) => ({ ...prev, [activeConfig.id]: editContent }));
       setTimeout(() => {
         setSaveSuccess(false);
         setEditMode(false);
@@ -212,6 +128,10 @@ export function Configuration() {
     setEditMode(false);
     setEditContent(originalContent);
     setViewTab("structured");
+    if (pendingConfig) {
+      setSelectedConfig(pendingConfig);
+      setPendingConfig(null);
+    }
   };
 
   const hasChanges = editContent !== originalContent;
@@ -220,6 +140,17 @@ export function Configuration() {
     return (
       <div className="flex items-center justify-center h-64">
         <Loader2 className="h-6 w-6 text-emerald-400 animate-spin" />
+      </div>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <div className="flex flex-col items-center gap-2 max-w-lg text-center">
+          <span className="text-sm text-red-400">Could not read Kata runtime configuration</span>
+          <span className="text-xs text-slate-400 font-mono break-all">{loadError}</span>
+        </div>
       </div>
     );
   }
@@ -251,7 +182,10 @@ export function Configuration() {
               key={config.id}
               onClick={() => {
                 if (editMode && hasChanges) {
+                  // Ask first; switch only after the discard is confirmed.
+                  setPendingConfig(config.id);
                   setConfirmDiscard(true);
+                  return;
                 }
                 setSelectedConfig(config.id);
                 if (editMode) {
@@ -600,7 +534,13 @@ export function Configuration() {
       </div>
 
       {/* Discard changes confirmation */}
-      <Dialog open={confirmDiscard} onOpenChange={setConfirmDiscard}>
+      <Dialog
+        open={confirmDiscard}
+        onOpenChange={(open) => {
+          setConfirmDiscard(open);
+          if (!open) setPendingConfig(null);
+        }}
+      >
         <DialogContent className="bg-[#131c31] border-slate-700 text-slate-200">
           <DialogHeader>
             <DialogTitle className="text-sm">Discard unsaved changes?</DialogTitle>
@@ -613,7 +553,10 @@ export function Configuration() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setConfirmDiscard(false)}
+              onClick={() => {
+                setConfirmDiscard(false);
+                setPendingConfig(null);
+              }}
               className="text-slate-400"
             >
               Keep Editing

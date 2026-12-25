@@ -1,10 +1,9 @@
 "use client";
 
-import React, { useState } from "react";
+import { useState } from "react";
 import { cn } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import { Button } from "@/components/ui/button";
 import {
   BookOpen,
@@ -12,12 +11,10 @@ import {
   FileArchive,
   CheckCircle2,
   Circle,
-  ChevronRight,
   Terminal,
   Copy,
   AlertTriangle,
   Lightbulb,
-  ArrowRight,
 } from "lucide-react";
 
 type GuideType = "rootfs" | "initrd";
@@ -41,7 +38,7 @@ const ROOTFS_STEPS: BuildStep[] = [
       "docker export $(docker create alpine:3.18) | tar -xf -",
       "",
       "# Option B: Debian minimal (~80MiB rootfs)",
-      "debootstrap --variant=minbase bookworm rootfs http://deb.debian.org/debian",
+      "debootstrap --variant=minbase bookworm rootfs https://deb.debian.org/debian",
       "",
       "# Option C: Ubuntu cloud (~120MiB rootfs)",
       "cloud-localds rootfs.img ubuntu-22.04-server-cloudimg-amd64.img",
@@ -53,11 +50,12 @@ const ROOTFS_STEPS: BuildStep[] = [
     description:
       "The kata-agent is the in-guest process that communicates with the host-side runtime over vsock. Without it, the host cannot manage containers inside the VM. The agent must be installed at /usr/bin/kata-agent (or /usr/local/bin/kata-agent) and a systemd service must be enabled.",
     commands: [
-      "# Download the kata-agent binary for your architecture",
-      "KATA_VERSION=2.5.0",
-      "wget -O rootfs/usr/bin/kata-agent \\",
-      '  "https://github.com/kata-containers/kata-containers/releases/download/${KATA_VERSION}/kata-agent"',
-      "chmod +x rootfs/usr/bin/kata-agent",
+      "# Build kata-agent from source at the version the host runtime runs",
+      "KATA_VERSION=$(kata-runtime --version | sed -n 's/^kata-runtime *: *//p')",
+      "git clone --depth 1 --branch \"${KATA_VERSION}\" https://github.com/kata-containers/kata-containers.git",
+      "make -C kata-containers/src/agent LIBC=gnu",
+      "AGENT=$(find kata-containers/src/agent/target -path '*/release/kata-agent' -type f | head -1)",
+      "install -D -m 0755 \"$AGENT\" rootfs/usr/bin/kata-agent",
       "",
       "# Install the systemd service unit",
       "cat > rootfs/etc/systemd/system/kata-containers.target << 'EOF'",
@@ -105,13 +103,10 @@ const ROOTFS_STEPS: BuildStep[] = [
   {
     title: "Configure networking and DNS",
     description:
-      "The guest VM needs working DNS resolution for container image pulls and outbound connectivity. Kata configures a virtual network interface via virtio-net, but DNS configuration must be present in the rootfs.",
+      "Kata attaches a virtio-net interface and the runtime writes the pod's DNS settings into the guest at sandbox start. The rootfs only needs an /etc/resolv.conf file the agent can replace: leave it empty rather than baking in a resolver.",
     commands: [
-      "# Ensure /etc/resolv.conf exists",
-      "echo 'nameserver 8.8.8.8' > rootfs/etc/resolv.conf",
-      "",
-      "# For systemd-resolved setups, create the symlink",
-      "ln -sf /run/systemd/resolve/stub-resolv.conf rootfs/etc/resolv.conf 2>/dev/null || true",
+      "# An empty file the Kata runtime fills in per sandbox",
+      ": > rootfs/etc/resolv.conf",
     ],
   },
   {
@@ -186,17 +181,13 @@ const INITRD_STEPS: BuildStep[] = [
       "# Create initramfs rootfs structure",
       "mkdir -p initrd-rootfs/{bin,sbin,etc,proc,sys,dev,usr/bin,usr/sbin,lib,lib64}",
       "",
-      "# Install Alpine base (minimal)",
-      "cd initrd-rootfs",
-      "apk -X http://dl-cdn.alpinelinux.org/alpine/v3.18/main \\",
-      "    -X http://dl-cdn.alpinelinux.org/alpine/v3.18/community \\",
-      "    -U --allow-untrusted --root . --initdb \\",
-      "    add alpine-base kata-agent",
+      "# Install Alpine base (minimal); put Alpine's signing keys",
+      "# (https://alpinelinux.org/keys/) in initrd-rootfs/etc/apk/keys first",
+      "apk -X https://dl-cdn.alpinelinux.org/alpine/v3.20/main \\",
+      "    -U --root initrd-rootfs --initdb add alpine-base",
       "",
-      "# Or install kata-agent manually",
-      "wget -O usr/bin/kata-agent \\",
-      '  "https://github.com/kata-containers/kata-containers/releases/download/2.5.0/kata-agent"',
-      "chmod +x usr/bin/kata-agent",
+      "# The kata-agent built from source in the rootfs step",
+      "install -D -m 0755 \"$AGENT\" initrd-rootfs/usr/bin/kata-agent",
     ],
   },
   {
@@ -247,16 +238,17 @@ const INITRD_STEPS: BuildStep[] = [
     description:
       "Point the Kata runtime configuration to your new kernel and initrd/rootfs images. Each hypervisor profile has its own configuration.toml. After updating the config, restart containerd (or the CRI runtime) to pick up the changes.",
     commands: [
-      "# Edit the relevant configuration.toml",
-      "sudo vim /usr/share/defaults/kata-containers/configuration-qemu.toml",
+      "# Copy the packaged profile to /etc (Kata reads /etc first; upgrades leave it alone)",
+      "sudo install -D -m 0644 /usr/share/defaults/kata-containers/configuration-qemu.toml /etc/kata-containers/configuration-qemu.toml",
+      "sudo vim /etc/kata-containers/configuration-qemu.toml",
       "",
       "# For initrd-based boot, set these paths:",
       "# kernel = \"/usr/share/kata-containers/kata-vmlinuz\"",
       "# initrd = \"/usr/share/kata-containers/kata-initrd.img\"",
       "",
-      "# For rootfs-based boot, set these paths:",
+      "# For disk-image boot (a raw image built from the rootfs by kata osbuilder):",
       "# kernel = \"/usr/share/kata-containers/kata-vmlinuz\"",
-      "# image = \"/usr/share/kata-containers/kata-rootfs.tar.gz\"",
+      "# image = \"/usr/share/kata-containers/kata-containers.img\"",
       "",
       "# Restart containerd to pick up config changes",
       "sudo systemctl restart containerd",
