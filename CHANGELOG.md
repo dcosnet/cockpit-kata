@@ -1,5 +1,19 @@
 # Changelog: cockpit-kata
 
+## [0.7.1] - 2026-12-25
+
+### Fixed
+- `qcrows-inspect` stripped section headers with `[\[\][:space:]]`, which
+  gawk only guesses at (it printed a warning on every field) and busybox
+  awk reads as a different set, so no `[ section ]` matched and every
+  field came out empty. It uses `[][[:space:]]`, the same on both.
+  Checked against an ai-lsc 3.6.0 stack image: `qcrows-verify` passes
+  11/0, `qcrows-inspect` prints every field, and SysDeck's bridge verify
+  passes on the same image.
+- `qcrows-inspect`'s archive listing printed `33[0;36m` around every
+  member: in sed's replacement, `\0` of `\033` means "the whole match".
+  Members are printed with `printf %b`.
+
 ## [0.7.0] - 2026-12-19
 
 ### Removed

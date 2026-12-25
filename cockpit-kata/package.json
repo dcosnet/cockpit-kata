@@ -1,6 +1,6 @@
 {
   "name": "cockpit-kata",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Cockpit module for managing Kata Containers: sandboxes, image import, build guides, runtime configuration, QCrows format",
   "main": "dist/index.js",
   "scripts": {

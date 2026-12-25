@@ -54,7 +54,7 @@ get_section_val() {
   local section="$1" key="$2"
   echo "$META" | awk -v sec="$section" -v key="$key" '
     /^[[:space:]]*\[/ {
-      hdr = $0; gsub(/[\[\][:space:]]/, "", hdr)
+      hdr = $0; gsub(/[][[:space:]]/, "", hdr)
       in_sec = (hdr == sec); next
     }
     in_sec && $0 ~ ("^[[:space:]]*" key "[[:space:]]*=") {
@@ -129,5 +129,7 @@ fi
 
 # ─── Archive contents (direct pipeline — no subshell loop) ──────────────────
 echo -e "${YELLOW}Archive Contents:${NC}"
-tar_list "$FILE" | sort | sed "s/^/  ${CYAN}/;s/$/${NC}/"
+tar_list "$FILE" | sort | while IFS= read -r member; do
+  printf '  %b%s%b\n' "$CYAN" "$member" "$NC"
+done
 echo ""
